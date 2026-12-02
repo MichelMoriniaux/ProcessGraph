@@ -1,0 +1,9 @@
+{
+  "files.associations": { "*.h": "cpp" },
+  "editor.tabSize": 3,
+  "editor.insertSpaces": true,
+  "files.trimTrailingWhitespace": true,
+  "files.insertFinalNewline": true,
+  "C_Cpp.default.cppStandard": "c++17",
+  "files.exclude": { "build": true }
+}

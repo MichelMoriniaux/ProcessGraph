@@ -1,0 +1,76 @@
+# CLAUDE.md — ProcessGraph (PixInsight PCL module)
+
+Context for Claude Code. Read this first; README.md has the user-facing description.
+
+## What this is
+A PixInsight process module (C++17, PCL) that provides **node-based processing pipelines**, Blender-shader-editor style.
+Nodes wrap arbitrary installed PixInsight processes; changing a parameter recomputes only the affected downstream nodes.
+
+## Status
+- Compiles and links cleanly on Windows (MSVC 2022, `/W3`, no warnings) and exports the three PixInsight entry points. Loads and runs in PixInsight (2026-12-01): LRGBCombination image-input sockets, editing in the native process window with icon auto-link, save/reload of the ProcessGraph icon, no crashes in manual testing.
+- The previously uncertain API calls (ImageWindow/View, EnumerationElements, TreeBox, VectorGraphics, IntegerResample, Timer, `Categories()`) were checked against the headers and match. `VectorGraphics` is declared in `pcl/Graphics.h` (no `VectorGraphics.h`); `Label` uses `EnableWordWrapping()`.
+- Still unverified (runtime behavior only): nested `ProcessInstance::ExecuteOn` inside `ProcessGraphInstance::ExecuteOn`.
+- **Core API facts, verified in PixInsight (2026-11) with LRGBCombination:**
+  - Scalar (non-table) parameters must be read/written with `rowIndex = 0` (`ScalarRow` in `GraphModel.cpp`). PCL's default `~0` makes the core fail with "Invalid table row index: <param>".
+  - Every failed core API call also pops up a modal "PixInsight API Error" dialog, so validate ids (e.g. against `Process::Parameters()`) before calling instead of relying on try/catch.
+  - Table calls with an explicit row (`ParameterValue/SetParameterValue(col, row)`, `TableRowCount`) work.
+  - Don't use `ProcessInstance::Icons()` / `IconsByProcessId()`: a crash dump showed heap corruption detected when `IconsByProcessId()` frees its buffer. Use `WorkspaceIcons()` in `ProcessGraphInterface.cpp` (direct `API->Process->EnumerateProcessIcons` call, oversized buffer, trivial callback) plus `FromIcon()` to get an icon's process.
+  - `ProcessInstance::FromSource()` returns null (not implemented in PCL); don't use it.
+
+## Layout
+| File | Responsibility |
+|---|---|
+| `ProcessGraphModule.*` | MetaModule + `InstallPixInsightModule()` entry point, version macros |
+| `ProcessGraphProcess.*` | MetaProcess (id `ProcessGraph`), views + global execution |
+| `ProcessGraphParameters.*` | Single `MetaString` parameter `graph` = serialized pipeline |
+| `ProcessGraphInstance.*` | ExecuteOn(View) (target Source -> single Output) and ExecuteGlobal (publish all Outputs) |
+| `GraphModel.*` | **UI-free** graph: nodes/links, cycle check, dirty propagation, lazy cached evaluation, (de)serialization |
+| `GraphCanvas.*` | Custom-painted node editor `pcl::Control` (VectorGraphics), mouse/keyboard/view-drop |
+| `ProcessGraphInterface.*` | ProcessInterface: toolbar, canvas, inspector (node settings, no parameter editing), icon auto-link, timers |
+| `rsc/icons/ProcessGraph.svg` | Process icon (`@module_icons_dir/ProcessGraph.svg`) |
+
+## Key design decisions (keep these unless the user says otherwise)
+- **Nodes wrap `pcl::ProcessInstance`** — never hard-code knowledge of specific processes; use `Process::Parameters()` / `ProcessParameter` introspection.
+- **Intermediate results live in hidden `ImageWindow`s** (`_PG<uid>_N<id>`), one fresh window per evaluation, `ExecuteOn(view, false)` to avoid swap files/history growth. Windows are owned by `GraphNode::owned` and force-closed in `ReleaseCache`.
+- **Dirty propagation**: any edit → `ProcessGraph::MarkDirty(id)` (node + downstream). Evaluation is pull-based from Output nodes.
+- **Parameters are edited in the process's own window**, not in ProcessGraph (the user's choice): clicking a Process node calls `LaunchInterface()`. PCL can't read another interface's instance, so edits return through a process icon: opening an unlinked node's window arms an auto-link to the next new icon of that process (`PollIcons`).
+- **Process node sockets**: 0 = execution target; 1..B = *image inputs* (string params / string table columns whose names denote image ids, found by `ProcessGraph::DiscoverImageInputs`; one socket per table row; a boolean `enabled` column follows the connection); then B+1.. = `$inN` aux inputs substituted in string params of a *cloned* instance. Socket labels for well-known tables (LRGB channels R,G,B,L) come from a small cosmetic hint table in `GraphModel.cpp`; this is the one deliberate exception to "no process-specific knowledge" and must stay presentational.
+- **Persistence**: whole graph is one string parameter. Node parameters are stored as explicit values (`EncodeParameters`/`DecodeParameters` in `GraphModel.cpp`: scalars, table row counts, table cells) and written back into a default instance, because `FromSource()` doesn't work. Unknown parameters are skipped so graphs survive process version changes. Current format is `#ProcessGraph 3`; v1-v2 (JS source) load with default node parameters, and v1 links are remapped. Line format documented in `GraphModel.cpp`. Keep it backward compatible (bump the header if the format changes and keep reading old versions).
+- **Re-entrancy**: evaluation pumps GUI events (`Module->ProcessEvents()`, and process execution itself), so clicks, drops and icon imports arrive mid-evaluation. Every handler that changes the graph must check `IsBusy()`; `ImportProcess` defers to `FinishBusy()`. Never mutate `m_graph` while `m_busy`.
+- **Global execution**: a Process node with `image` unconnected but image inputs connected runs `ExecuteGlobal()` and adopts the one new image window (hidden, renamed to its cache id; extra new windows are closed). This is how ChannelCombination-style nodes work.
+- `ProcessGraphInstance::CanExecute*` use `Deserialize( text, false )` (structure only): the core calls them often, and restoring parameters makes many core API calls.
+- **Interface live update**: edits call `ScheduleRecompute()` → 250 ms single-shot debounce timer → `Recompute()` (guarded by `m_busy` against re-entry from `ProcessEvents`).
+- **Icon sync**: 1 s periodic timer polls `ProcessInstance::FromIcon` for nodes with `linkIcon`; compares `ToSource()` text to detect changes. This is how all parameter edits reach a node.
+- `GraphModel` must stay independent of the UI so `ProcessGraphInstance` can use it headless.
+
+## PCL conventions to follow
+- Everything in `namespace pcl`. Globals `TheXxxProcess`, `TheXxxInterface`, `TheXxxParameter`.
+- GUI built in a nested `GUIData` struct; controls are value members added to sizers; event handlers named `e_Xxx`, registered with casts like `(Button::click_event_handler)&Class::e_Click, w`.
+- Use `SetScaled*` / `DisplayPixelRatio()` for sizes (HiDPI). Canvas stores node positions in logical units.
+- Errors: throw `pcl::Error`; catch `pcl::Exception&` and use `.Message()`.
+- Do not use Qt or platform APIs directly — PCL only.
+- Hold PCL strings in PCL containers (`IsoStringList`, `StringList`, `Array<T>`), not `std::vector`, and never run `std::sort`/`erase`/`insert`/`remove`/`rotate` on containers of PCL strings (or structs that contain them). A moved-from `GenericString` has a null data pointer, and move-assigning into it writes to address 0. That crashed the interface on open. `std::vector<std::unique_ptr<...>>` and vectors of plain ints are fine.
+- Avoid `%s` in `String::Format` with narrow strings; concatenate instead.
+- Don't use non-ASCII literals in `const char*` strings (they're not UTF-8-decoded); use `char16_type` values if needed.
+
+## Build
+Prereqs: PCL SDK (https://gitlab.com/pixinsight/PCL) and environment variables `PCLDIR`, `PCLINCDIR`, `PCLSRCDIR`, `PCLLIBDIR64`, `PCLBINDIR64` (see PCL README).
+
+- Linux/macOS: `make` (Release) or `make debug`; output in `build/`. `make install` copies the module into `$PCLBINDIR64` and the icon into the PixInsight icons dir.
+- Windows (MSVC 2022): `build-windows.bat` → `build\ProcessGraph-pxm.dll`. The first time, run `build-windows.bat deps`: the PCL clone ships no prebuilt libs and no vc17 project for the core library, so this builds `PCL-pxi.lib` (directly with `cl`/`lib`) and lcms/lz4/zlib/zstd (their vc17 projects) into `%PCLLIBDIR64%` (default `%PCLDIR%\lib\windows\x64`). Compiler flags must match PCL's vc17 projects; in particular **`/EHa`, not `/EHsc`**, for both PCL and the module (an `/EHsc` build crashed in PixInsight with a null write during exception unwinding).
+- If the hand-written build files drift from PCL's flags: regenerate build files with PixInsight's *Script ▸ Development ▸ MakefileGenerator* and prefer those.
+- **Crash analysis**: Windows keeps full dumps in `%LOCALAPPDATA%\CrashDumps\PixInsight.exe.<pid>.dmp`, and `cdb` is installed (`C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe`): `cdb -z <dump> -logo <log> -c ".ecxr;kn 60;lmvm ProcessGraph_pxm;q"`. The Event Log (Application, ids 1000/1001) has the exception code. Heap corruption (0xC0000374) is detected after the fact; if a stack isn't conclusive, enable full PageHeap for PixInsight.exe (`gflags /p /enable PixInsight.exe /full`, ask the user first, disable afterwards) to stop at the faulting write.
+- Every Windows build writes `build\ProcessGraph-pxm.map`. A crash address in the PixInsight console resolves through it: the low 16 bits of the address are the RVA modulo 0x10000 (DLLs load at 64 KB-aligned bases), so look for the function covering RVA `0x....XXXX` in the map, then confirm with `dumpbin /disasm`.
+- VS Code: *Terminal ▸ Run Build Task* (Ctrl/Cmd+Shift+B) runs `make`. IntelliSense reads PCL headers via `${env:PCLINCDIR}`.
+- There are no unit tests yet. `GraphModel` serialization and dirty propagation are good candidates, but they depend on PCL types; a test target would need to link PCL.
+
+Testing in PixInsight: *Process ▸ Modules ▸ Install Modules*, select the built `ProcessGraph-pxm.*`. Unsigned modules require the developer settings that allow loading them (see PixInsight docs on module signing). Restart PixInsight to reload a rebuilt module.
+
+## Roadmap (suggested order)
+1. Make it compile and load; fix API mismatches.
+2. Smoke test: Source → HistogramTransformation → Output; slider changes update the output window live.
+3. Processes that create new images (ChannelExtraction, ImageIntegration, StarNet "create star image"): node mode that diffs `ImageWindow::AllWindows()` before/after and adopts new windows as extra outputs.
+4. Undo/redo for graph edits (stack of `Serialize()` snapshots).
+5. Canvas: wheel zoom, box select, frames/reroutes, node thumbnails from cached images (`ImageVariant` → `Bitmap`).
+6. Node groups (sub-graphs) and saving reusable groups.
+7. Hide working windows from View Explorer / view lists if PCL allows.

@@ -1,0 +1,43 @@
+{
+  "configurations": [
+    {
+      "name": "Linux",
+      "includePath": [
+        "${workspaceFolder}/**",
+        "${env:PCLINCDIR}",
+        "${env:PCLSRCDIR}/3rdparty"
+      ],
+      "defines": ["__PCL_LINUX", "_REENTRANT"],
+      "compilerPath": "/usr/bin/g++",
+      "cStandard": "c11",
+      "cppStandard": "c++17",
+      "intelliSenseMode": "linux-gcc-x64"
+    },
+    {
+      "name": "Mac",
+      "includePath": [
+        "${workspaceFolder}/**",
+        "${env:PCLINCDIR}",
+        "${env:PCLSRCDIR}/3rdparty"
+      ],
+      "defines": ["__PCL_MACOSX", "_REENTRANT"],
+      "compilerPath": "/usr/bin/clang++",
+      "cStandard": "c11",
+      "cppStandard": "c++17",
+      "intelliSenseMode": "macos-clang-arm64"
+    },
+    {
+      "name": "Win32",
+      "includePath": [
+        "${workspaceFolder}/**",
+        "${env:PCLINCDIR}",
+        "${env:PCLSRCDIR}/3rdparty"
+      ],
+      "defines": ["__PCL_WINDOWS", "_REENTRANT", "NOMINMAX", "WIN32_LEAN_AND_MEAN"],
+      "cStandard": "c11",
+      "cppStandard": "c++17",
+      "intelliSenseMode": "windows-msvc-x64"
+    }
+  ],
+  "version": 4
+}
