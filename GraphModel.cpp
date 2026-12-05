@@ -101,14 +101,7 @@ static ImageWindow MakeHiddenCopy( const ImageVariant& src, const IsoString& id 
    return w;
 }
 
-/*
- * Row index to pass for scalar (non-table) parameters in ProcessInstance
- * ParameterValue() / SetParameterValue(). PCL's default (~0, "not a table
- * cell") is rejected by the PixInsight core ("Invalid table row index"), and
- * every failed call pops up a core error dialog; row 0 works. Verified on
- * PixInsight 2026-11 with LRGBCombination.mL.
- */
-static const size_type ScalarRow = 0;
+static const size_type ScalarRow = ScalarParameterRow; // see GraphModel.h
 
 /*
  * Replaces $in1..$inN tokens in every string parameter (including string
@@ -423,6 +416,67 @@ image_input_list ProcessGraph::DiscoverImageInputs( const Process& P )
 }
 
 // ----------------------------------------------------------------------------
+// Table rows
+// ----------------------------------------------------------------------------
+
+/*
+ * Rebuilds a table with 'newRows' rows: new row j takes old row map(j), or
+ * column defaults when map(j) < 0. Only writable columns are copied.
+ */
+template <class RowMap>
+static bool RebuildTable( ProcessInstance& inst, const ProcessParameter& table, size_type newRows, RowMap map )
+{
+   size_type minRows = 0, maxRows = 0;
+   table.GetLengthLimits( minRows, maxRows );
+   if ( newRows < minRows || newRows > maxRows )
+      return false;
+
+   ProcessParameter::parameter_list columns;
+   for ( const ProcessParameter& c : table.TableColumns() )
+      if ( !c.IsReadOnly() )
+         columns.Add( c );
+
+   size_type oldRows = inst.TableRowCount( table );
+   Array<Variant> cells; // row-major, oldRows x columns
+   for ( size_type r = 0; r < oldRows; ++r )
+      for ( const ProcessParameter& c : columns )
+         cells.Add( inst.ParameterValue( c, r ) );
+
+   if ( !inst.AllocateTableRows( table, newRows ) )
+      return false;
+
+   for ( size_type j = 0; j < newRows; ++j )
+   {
+      int from = map( j );
+      for ( size_type k = 0; k < columns.Length(); ++k )
+      {
+         Variant v = (from >= 0 && size_type( from ) < oldRows) ? cells[size_type( from )*columns.Length() + k]
+                                                               : columns[k].DefaultValue();
+         if ( v.IsValid() )
+            inst.SetParameterValue( v, columns[k], j );
+      }
+   }
+   return true;
+}
+
+bool ProcessGraph::InsertTableRow( ProcessInstance& inst, const ProcessParameter& table, size_type row )
+{
+   size_type rows = inst.TableRowCount( table );
+   row = Min( row, rows );
+   return RebuildTable( inst, table, rows+1,
+                        [row]( size_type j ) { return (j < row) ? int( j ) : (j == row) ? -1 : int( j-1 ); } );
+}
+
+bool ProcessGraph::RemoveTableRow( ProcessInstance& inst, const ProcessParameter& table, size_type row )
+{
+   size_type rows = inst.TableRowCount( table );
+   if ( row >= rows )
+      return false;
+   return RebuildTable( inst, table, rows-1,
+                        [row]( size_type j ) { return (j < row) ? int( j ) : int( j+1 ); } );
+}
+
+// ----------------------------------------------------------------------------
 // GraphNode
 // ----------------------------------------------------------------------------
 
@@ -436,6 +490,15 @@ String GraphNode::InputName( int socket ) const
          return imageInputs[socket-1].label;
       return String().Format( "$in%d", socket - FirstAuxSocket() + 1 );
    }
+   return String();
+}
+
+String GraphNode::OutputName( int socket ) const
+{
+   if ( socket == 0 )
+      return "result";
+   if ( socket >= 1 && socket <= int( outputNames.Length() ) )
+      return outputNames[socket-1];
    return String();
 }
 
@@ -542,13 +605,13 @@ bool ProcessGraph::IsReachable( int from, int to ) const
    return false;
 }
 
-bool ProcessGraph::Connect( int fromNode, int toNode, int toSocket )
+bool ProcessGraph::Connect( int fromNode, int toNode, int toSocket, int fromSocket )
 {
    GraphNode* a = Node( fromNode );
    GraphNode* b = Node( toNode );
    if ( a == nullptr || b == nullptr )
       return false;
-   if ( a->kind == NodeKind::Output )
+   if ( fromSocket < 0 || fromSocket >= a->NumberOfOutputs() )
       return false;
    if ( toSocket < 0 || toSocket >= b->NumberOfInputs() )
       return false;
@@ -560,6 +623,7 @@ bool ProcessGraph::Connect( int fromNode, int toNode, int toSocket )
    l.fromNode = fromNode;
    l.toNode = toNode;
    l.toSocket = toSocket;
+   l.fromSocket = fromSocket;
    m_links.push_back( l );
    MarkDirty( toNode );
    return true;
@@ -597,10 +661,13 @@ void ProcessGraph::SetProcessInstance( int id, const ProcessInstance& instance )
    n->instance.reset( new ProcessInstance( instance.Clone() ) );
    if ( processId != n->processId )
    {
+      ReleaseCache( *n );
       n->processId = processId;
       n->imageInputs = DiscoverImageInputs( instance.ParentProcess() );
+      n->outputNames.Clear(); // learned again on the next evaluation
       m_links.erase( std::remove_if( m_links.begin(), m_links.end(),
-                        [n]( const GraphLink& l ) { return l.toNode == n->id && l.toSocket >= n->NumberOfInputs(); } ),
+                        [n]( const GraphLink& l ) { return (l.toNode == n->id && l.toSocket >= n->NumberOfInputs())
+                                                        || (l.fromNode == n->id && l.fromSocket > 0); } ),
                      m_links.end() );
    }
    MarkDirty( id );
@@ -643,6 +710,10 @@ void ProcessGraph::ReleaseCache( GraphNode& n )
       n.owned.ForceClose();
       n.owned = ImageWindow();
    }
+   for ( ImageWindow& w : n.extraOwned )
+      if ( !w.IsNull() )
+         w.ForceClose();
+   n.extraOwned.Clear();
 }
 
 void ProcessGraph::ReleaseCaches()
@@ -731,6 +802,24 @@ View ProcessGraph::Evaluate( int id )
    return n->result;
 }
 
+View ProcessGraph::Evaluate( int id, int outputSocket )
+{
+   if ( outputSocket == 0 )
+      return Evaluate( id );
+   GraphNode* n = Node( id );
+   if ( n == nullptr )
+      throw Error( String().Format( "ProcessGraph: invalid node #%d", id ) );
+   // Extra outputs may be renumbered by the evaluation (see AdoptNewWindows):
+   // look the socket up again by name afterwards.
+   String name = n->OutputName( outputSocket );
+   Evaluate( id );
+   for ( size_type i = 0; i < n->outputNames.Length(); ++i )
+      if ( n->outputNames[i] == name )
+         if ( i < n->extraOwned.Length() && !n->extraOwned[i].IsNull() )
+            return n->extraOwned[i].MainView();
+   throw Error( n->Title() + ": the process did not create the '" + name + "' image this time." );
+}
+
 void ProcessGraph::EvaluateSource( GraphNode& n )
 {
    View v = (n.isTarget && !m_target.IsNull()) ? m_target : View::ViewById( n.viewId );
@@ -770,18 +859,16 @@ void ProcessGraph::EvaluateProcess( GraphNode& n )
    for ( size_type j = 0; j < n.imageInputs.Length(); ++j )
    {
       const GraphLink* l = LinkInto( n.id, 1 + int( j ) );
-      imageIds << ((l != nullptr) ? String( Evaluate( l->fromNode ).FullId() ) : String());
+      imageIds << ((l != nullptr) ? String( Evaluate( l->fromNode, l->fromSocket ).FullId() ) : String());
       if ( l != nullptr )
          anyImageInput = true;
    }
 
    // With 'image' connected, the process runs on a copy of it. Without it,
-   // a node whose image inputs are connected runs globally and adopts the
-   // image the process creates (e.g. ChannelCombination from R,G,B inputs).
+   // the process runs globally and the node adopts the image it creates
+   // (e.g. ChannelCombination from R,G,B inputs, or ImageIntegration).
    const GraphLink* primary = LinkInto( n.id, 0 );
-   if ( primary == nullptr && !anyImageInput )
-      throw Error( "Process node '" + n.Title() + "': input 'image' is not connected." );
-   View in = (primary != nullptr) ? Evaluate( primary->fromNode ) : View::Null();
+   View in = (primary != nullptr) ? Evaluate( primary->fromNode, primary->fromSocket ) : View::Null();
 
    StringList auxIds;
    for ( int k = 1; k <= n.auxInputs; ++k )
@@ -789,7 +876,7 @@ void ProcessGraph::EvaluateProcess( GraphNode& n )
       const GraphLink* l = LinkInto( n.id, n.FirstAuxSocket() + k - 1 );
       if ( l == nullptr )
          throw Error( "Process node '" + n.Title() + "': input $in" + String().Format( "%d", k ) + " is not connected." );
-      auxIds << String( Evaluate( l->fromNode ).FullId() );
+      auxIds << String( Evaluate( l->fromNode, l->fromSocket ).FullId() );
    }
 
    // Fresh hidden window per evaluation: no undo history accumulates, and the
@@ -846,6 +933,8 @@ void ProcessGraph::EvaluateProcess( GraphNode& n )
    String whyNot;
    if ( in.IsNull() )
    {
+      if ( !anyImageInput && !exec.CanExecuteGlobal( whyNot ) )
+         throw Error( "Process node '" + n.Title() + "': input 'image' is not connected." );
       ExecuteGlobalAndAdopt( n, exec );
       return;
    }
@@ -854,9 +943,15 @@ void ProcessGraph::EvaluateProcess( GraphNode& n )
    if ( !exec.CanExecuteOn( target, whyNot ) )
       throw Error( n.Title() + ": " + whyNot );
 
+   IsoStringList before = WindowIds();
    Console().WriteLn( "<end><cbr><b>ProcessGraph:</b> " + n.Title() );
    if ( !exec.ExecuteOn( target, false/*swapFile*/ ) )
+   {
+      AdoptNewWindows( n, before, false ); // don't leave partial outputs behind
       throw Error( n.Title() + ": process execution failed." );
+   }
+   // Images created besides the target (ChannelExtraction, StarNet stars, ...).
+   AdoptNewWindows( n, before, false );
 }
 
 /*
@@ -870,31 +965,130 @@ void ProcessGraph::ExecuteGlobalAndAdopt( GraphNode& n, ProcessInstance& exec )
    if ( !exec.CanExecuteGlobal( whyNot ) )
       throw Error( n.Title() + ": input 'image' is not connected, and the process cannot run globally: " + whyNot );
 
-   IsoStringList before;
-   for ( const ImageWindow& w : ImageWindow::AllWindows() )
-      before << w.MainView().FullId();
-
+   IsoStringList before = WindowIds();
    Console().WriteLn( "<end><cbr><b>ProcessGraph:</b> " + n.Title() + " (global)" );
    if ( !exec.ExecuteGlobal() )
+   {
+      AdoptNewWindows( n, before, false );
       throw Error( n.Title() + ": process execution failed." );
+   }
+   AdoptNewWindows( n, before, true );
+}
 
-   ImageWindow created;
-   for ( ImageWindow& w : ImageWindow::AllWindows() )
+IsoStringList ProcessGraph::WindowIds()
+{
+   IsoStringList ids;
+   for ( const ImageWindow& w : ImageWindow::AllWindows() )
+      ids << w.MainView().FullId();
+   return ids;
+}
+
+/*
+ * Socket label for a window a process created: its id without the node's
+ * working-window prefix, e.g. "_PG1_N3_R" -> "R" (ChannelExtraction on the
+ * hidden window "_PG1_N3"), or the id itself ("integration", "rejection_low").
+ */
+static String CreatedImageLabel( const IsoString& windowId, const IsoString& cacheId )
+{
+   IsoString s = windowId;
+   if ( s.StartsWith( cacheId ) )
+      s = s.Substring( cacheId.Length() );
+   while ( s.StartsWith( '_' ) )
+      s = s.Substring( 1 );
+   return s.IsEmpty() ? String( "image" ) : String( s );
+}
+
+/*
+ * Adopts the image windows created since 'before' as outputs of node n: they
+ * are hidden and renamed to stable working ids (_PG<uid>_N<id>_o<k>), so that
+ * $inN references to them stay valid. With firstIsResult, the first new
+ * window becomes the node's result (global execution).
+ *
+ * Extra outputs keep their socket when the process creates an image with the
+ * same label again. Outputs that were not produced this time are dropped
+ * unless a link uses them; links are renumbered in place (never erased: this
+ * runs inside Evaluate(), whose callers may hold link pointers).
+ */
+void ProcessGraph::AdoptNewWindows( GraphNode& n, const IsoStringList& before, bool firstIsResult )
+{
+   Array<ImageWindow> created;
+   for ( const ImageWindow& w : ImageWindow::AllWindows() )
       if ( !before.Contains( w.MainView().FullId() ) )
+         created.Add( w );
+
+   size_type first = 0;
+   if ( firstIsResult )
+   {
+      if ( created.IsEmpty() )
+         throw Error( n.Title() + ": the process did not create an image. Connect the 'image' input to run it on an image." );
+      ImageWindow& w = created[0];
+      w.Hide();
+      w.MainView().Rename( CacheId( n ) );
+      n.owned = w;
+      n.result = w.MainView();
+      first = 1;
+   }
+
+   // Match the other new windows to output sockets by label.
+   StringList names = n.outputNames;
+   Array<ImageWindow> windows( names.Length() );
+   for ( size_type i = first; i < created.Length(); ++i )
+   {
+      ImageWindow& w = created[i];
+      String label = CreatedImageLabel( w.MainView().FullId(), CacheId( n ) );
+      String unique = label;
+      for ( int k = 2; ; ++k )
       {
-         if ( created.IsNull() )
-            created = w;
-         else
-            w.ForceClose();
+         size_type j = 0;
+         for ( ; j < names.Length(); ++j )
+            if ( names[j] == unique )
+               break;
+         if ( j == names.Length() ) // new output
+         {
+            names.Add( unique );
+            windows.Add( w );
+            break;
+         }
+         if ( windows[j].IsNull() ) // known output, produced again
+         {
+            windows[j] = w;
+            break;
+         }
+         unique = label + String().Format( "_%d", k ); // two images with the same label
       }
+   }
 
-   if ( created.IsNull() )
-      throw Error( n.Title() + ": the process did not create an image. Connect the 'image' input to run it on an image." );
+   // Drop outputs that are neither produced nor linked; renumber links.
+   n.outputNames.Clear();
+   n.extraOwned.Clear();
+   std::vector<int> socketMap( names.Length() + 1, -1 ); // old socket -> new socket
+   socketMap[0] = 0;
+   for ( size_type j = 0; j < names.Length(); ++j )
+   {
+      bool linked = false;
+      for ( const GraphLink& l : m_links )
+         if ( l.fromNode == n.id && l.fromSocket == int( j+1 ) )
+            linked = true;
+      if ( !windows[j].IsNull() || linked )
+      {
+         n.outputNames.Add( names[j] );
+         n.extraOwned.Add( windows[j] );
+         socketMap[j+1] = int( n.outputNames.Length() );
+      }
+   }
+   for ( GraphLink& l : m_links )
+      if ( l.fromNode == n.id && l.fromSocket > 0 && l.fromSocket < int( socketMap.size() ) )
+         l.fromSocket = socketMap[l.fromSocket];
 
-   created.Hide();
-   created.MainView().Rename( CacheId( n ) );
-   n.owned = created;
-   n.result = created.MainView();
+   for ( size_type j = 0; j < n.extraOwned.Length(); ++j )
+   {
+      ImageWindow& w = n.extraOwned[j];
+      if ( !w.IsNull() )
+      {
+         w.Hide();
+         w.MainView().Rename( CacheId( n ) + IsoString().Format( "_o%u", unsigned( j+1 ) ) );
+      }
+   }
 }
 
 void ProcessGraph::EvaluateOutput( GraphNode& n )
@@ -903,7 +1097,7 @@ void ProcessGraph::EvaluateOutput( GraphNode& n )
    if ( l == nullptr )
       throw Error( "Output '" + n.Title() + "': input is not connected." );
    ReleaseCache( n );
-   n.result = Evaluate( l->fromNode );
+   n.result = Evaluate( l->fromNode, l->fromSocket );
 }
 
 ImageWindow ProcessGraph::Publish( int outputNodeId )
@@ -958,10 +1152,15 @@ int ProcessGraph::PublishAll( StringList& errors )
 // ----------------------------------------------------------------------------
 // Serialization
 //
-//    #ProcessGraph 3
+//    #ProcessGraph 4
 //    scale|<n>
-//    node|<id>|<kind>|<x>|<y>|<label>|<processId>|<viewId>|<aux>|<isTarget>|<linkIcon>|<iconId>|<parameters>
-//    link|<from>|<to>|<socket>
+//    node|<id>|<kind>|<x>|<y>|<label>|<processId>|<viewId>|<aux>|<isTarget>|<linkIcon>|<iconId>|<parameters>|<outputs>
+//    link|<from>|<to>|<socket>|<fromSocket>
+//
+// Version 4: process nodes can have extra output sockets (images the process
+// creates). <outputs> lists their labels (sockets 1..K), comma separated, each
+// as Base64 of UTF-8; links carry the output socket. Older versions have no
+// extra outputs (<fromSocket> = 0).
 //
 // Version 3: <instanceSource> is replaced by <parameters>, the encoding of
 // EncodeParameters() (FromSource() is not implemented in PCL, so the JS source
@@ -973,14 +1172,12 @@ int ProcessGraph::PublishAll( StringList& errors )
 // sockets. Version 1 had no image inputs ($inN at 1..N); its links are
 // remapped on load.
 //
-// Fields are escaped (\\, \n, \r, \p for '|'). The process instance is stored
-// as JavaScript source generated by ProcessInstance::ToSource(), so it is
-// human-readable and survives process version changes the same way icons do.
+// Fields are escaped (\\, \n, \r, \p for '|').
 // ----------------------------------------------------------------------------
 
 String ProcessGraph::Serialize() const
 {
-   String s = "#ProcessGraph 3\n";
+   String s = "#ProcessGraph 4\n";
    s.AppendFormat( "scale|%d\n", m_previewScale );
    for ( const auto& n : m_nodes )
    {
@@ -996,10 +1193,14 @@ String ProcessGraph::Serialize() const
       s += Esc( String( n->viewId ) ) + '|';
       s.AppendFormat( "%d|%d|%d|", n->auxInputs, n->isTarget ? 1 : 0, n->linkIcon ? 1 : 0 );
       s += Esc( String( n->iconId ) ) + '|';
-      s += Esc( src ) + '\n';
+      s += Esc( src ) + '|';
+      IsoStringList outputs;
+      for ( const String& name : n->outputNames )
+         outputs << IsoString::ToBase64( name.ToUTF8() );
+      s += String( IsoString().ToSeparated( outputs, ',' ) ) + '\n';
    }
    for ( const GraphLink& l : m_links )
-      s.AppendFormat( "link|%d|%d|%d\n", l.fromNode, l.toNode, l.toSocket );
+      s.AppendFormat( "link|%d|%d|%d|%d\n", l.fromNode, l.toNode, l.toSocket, l.fromSocket );
    return s;
 }
 
@@ -1021,7 +1222,7 @@ void ProcessGraph::Deserialize( const String& text, bool restoreParameters )
       if ( line.StartsWith( "#ProcessGraph " ) )
       {
          version = line.Substring( 14 ).Trimmed().ToInt();
-         if ( version < 1 || version > 3 )
+         if ( version < 1 || version > 4 )
             throw Error( String().Format( "ProcessGraph: unsupported graph format version %d", version ) );
          continue;
       }
@@ -1050,6 +1251,21 @@ void ProcessGraph::Deserialize( const String& text, bool restoreParameters )
          n->isTarget  = f[9].ToInt() != 0;
          n->linkIcon  = f[10].ToInt() != 0;
          n->iconId    = f[11].ToUTF8();
+         if ( f.Length() >= 14 && n->kind == NodeKind::Process )
+         {
+            IsoStringList outputs;
+            IsoString( f[13].ToUTF8() ).Break( outputs, ',' );
+            for ( const IsoString& o : outputs )
+               if ( !o.IsEmpty() )
+               {
+                  ByteArray bytes = o.FromBase64();
+                  IsoString utf8; // null-terminated copy, see DecodeValue()
+                  if ( !bytes.IsEmpty() )
+                     utf8 = IsoString( reinterpret_cast<const char*>( bytes.Begin() ),
+                                       reinterpret_cast<const char*>( bytes.End() ) );
+                  n->outputNames << String::UTF8ToUTF16( utf8.c_str() );
+               }
+         }
 
          if ( n->kind == NodeKind::Process && restoreParameters )
          {
@@ -1093,6 +1309,8 @@ void ProcessGraph::Deserialize( const String& text, bool restoreParameters )
          l.fromNode = f[1].ToInt();
          l.toNode   = f[2].ToInt();
          l.toSocket = f[3].ToInt();
+         if ( f.Length() >= 5 )
+            l.fromSocket = f[4].ToInt();
          m_links.push_back( l );
       }
    }
@@ -1109,8 +1327,10 @@ void ProcessGraph::Deserialize( const String& text, bool restoreParameters )
    m_links.erase( std::remove_if( m_links.begin(), m_links.end(),
                      [this]( const GraphLink& l )
                      {
+                        GraphNode* a = Node( l.fromNode );
                         GraphNode* b = Node( l.toNode );
-                        return Node( l.fromNode ) == nullptr || b == nullptr || l.toSocket >= b->NumberOfInputs();
+                        return a == nullptr || b == nullptr || l.toSocket >= b->NumberOfInputs()
+                            || l.fromSocket < 0 || l.fromSocket >= a->NumberOfOutputs();
                      } ),
                   m_links.end() );
 

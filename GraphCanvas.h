@@ -4,12 +4,13 @@
 //
 // Custom-painted node editor control (Blender-style):
 //  - drag a node header/body to move it
-//  - drag from an output socket (right) to an input socket (left) to link
+//  - drag from an output socket (right) to an input socket (left) to link;
+//    Process nodes have one output per image they produce (result + created)
 //  - drag an already-connected input socket to detach/re-route the link
 //  - drag on empty space (or middle button) to pan
-//  - click a Process node -> open its process window (edits come back through
-//    a linked process icon, see ProcessGraphInterface)
-//  - double-click an Output node -> publish
+//  - click a node -> select it (its parameters show in the inspector)
+//  - double-click a Process node -> open its process window;
+//    double-click an Output node -> publish
 //  - Delete/Backspace: remove the selected node
 //  - drop an image (drag its view selector tab) onto the canvas -> Source node
 // ----------------------------------------------------------------------------
@@ -52,6 +53,7 @@ private:
 
    Drag   m_drag = Drag::None;
    int    m_dragNode = -1;      // node being moved, or link source node
+   int    m_dragSocket = 0;     // link source output socket
    DPoint m_dragStart;          // logical
    DPoint m_dragOrigin;         // node pos / pan at drag start
    DPoint m_mouse;              // current logical mouse position
@@ -64,10 +66,10 @@ private:
    DPoint ToScreen( const DPoint& p ) const;
    DRect  NodeRect( const GraphNode& n ) const;
    DPoint InSocket( const GraphNode& n, int socket ) const;
-   DPoint OutSocket( const GraphNode& n ) const;
+   DPoint OutSocket( const GraphNode& n, int socket ) const;
 
    int  HitNode( const DPoint& p ) const;
-   bool HitOutSocket( const DPoint& p, int& node ) const;
+   bool HitOutSocket( const DPoint& p, int& node, int& socket ) const;
    bool HitInSocket( const DPoint& p, int& node, int& socket ) const;
 
    // Event handlers -----------------------------------------------------------

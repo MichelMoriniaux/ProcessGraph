@@ -34,7 +34,13 @@ enum class NodeKind
 };
 
 /*
- * Every node has exactly one output socket. Process node input sockets:
+ * Output sockets: Source and Process nodes have socket 0, "result" (for a
+ * Process node, the image it was executed on, or the image a global execution
+ * created). Process nodes also get one extra output socket (1..K) for every
+ * other image window the process creates, e.g. ChannelExtraction R,G,B or a
+ * StarNet star image; see GraphNode::outputNames. Output nodes have none.
+ *
+ * Process node input sockets:
  *
  *    0            primary image: the image the process is executed on.
  *    1..B         image inputs: process parameters that hold an image
@@ -62,11 +68,22 @@ struct ImageInput
 };
 
 using image_input_list = Array<ImageInput>;
+
+/*
+ * Row index to pass for scalar (non-table) parameters in ProcessInstance
+ * ParameterValue() / SetParameterValue(). PCL's default (~0, "not a table
+ * cell") is rejected by the PixInsight core ("Invalid table row index"), and
+ * every failed call pops up a core error dialog; row 0 works. Verified on
+ * PixInsight 2026-11 with LRGBCombination.mL.
+ */
+constexpr size_type ScalarParameterRow = 0;
+
 struct GraphLink
 {
-   int fromNode = -1;
-   int toNode   = -1;
-   int toSocket = 0;
+   int fromNode   = -1;
+   int toNode     = -1;
+   int toSocket   = 0;
+   int fromSocket = 0;  // output socket of fromNode
 };
 
 struct GraphNode
@@ -84,12 +101,16 @@ struct GraphNode
    bool        linkIcon = false; // Process: keep parameters synced with a process icon
    IsoString   iconId;
    DPoint      pos = DPoint( 0, 0 ); // logical canvas coordinates
+   StringList  outputNames;    // Process: labels of extra output sockets 1..K, learned
+                               // from the windows the process created (persisted, so
+                               // links survive reloading before the next evaluation)
 
    // Runtime state ----------------------------------------------------------
    bool        dirty = true;
    bool        visiting = false;
    View        result;          // evaluated image (may be an owned hidden window or a source view)
    ImageWindow owned;           // hidden window owned by this node, if any
+   Array<ImageWindow> extraOwned; // extra outputs, parallel to outputNames; null = not produced
    String      error;
    double      seconds = 0;
    String      lastIconSource;
@@ -110,7 +131,19 @@ struct GraphNode
       return 1 + int( imageInputs.Length() );
    }
 
+   int NumberOfOutputs() const
+   {
+      switch ( kind )
+      {
+      case NodeKind::Source:  return 1;
+      case NodeKind::Output:  return 0;
+      default:
+      case NodeKind::Process: return 1 + int( outputNames.Length() );
+      }
+   }
+
    String InputName( int socket ) const;
+   String OutputName( int socket ) const;
    String Title() const;
 };
 
@@ -143,7 +176,7 @@ public:
    void RemoveNode( int id );
 
    // Returns false (and does nothing) if the link would create a cycle.
-   bool Connect( int fromNode, int toNode, int toSocket );
+   bool Connect( int fromNode, int toNode, int toSocket, int fromSocket = 0 );
    void Disconnect( int toNode, int toSocket );
 
    void SetAuxInputs( int id, int count );
@@ -154,6 +187,13 @@ public:
    // Image-identifier parameters of a process, in socket order. Never throws
    // (returns an empty list if the process cannot be introspected).
    static image_input_list DiscoverImageInputs( const Process& process );
+
+   // Inserts a row (filled with column defaults) before 'row', or removes
+   // 'row', from a table parameter of an instance. The core can only
+   // reallocate a whole table, so the other rows are copied and written back.
+   // Row limits are checked first; returns false if the change is not allowed.
+   static bool InsertTableRow( ProcessInstance& instance, const ProcessParameter& table, size_type row );
+   static bool RemoveTableRow( ProcessInstance& instance, const ProcessParameter& table, size_type row );
 
    // Evaluation --------------------------------------------------------------
 
@@ -170,6 +210,9 @@ public:
 
    // Evaluates node id (and, lazily, its upstream). Throws pcl::Error.
    View Evaluate( int id );
+   // Same, returning the image of an output socket (0 = result). Throws if
+   // the process did not produce that output in this evaluation.
+   View Evaluate( int id, int outputSocket );
 
    // Evaluates an Output node and copies the result into its named window,
    // creating/showing the window if needed. Returns the window.
@@ -206,6 +249,8 @@ private:
    void EvaluateSource( GraphNode& n );
    void EvaluateProcess( GraphNode& n );
    void ExecuteGlobalAndAdopt( GraphNode& n, ProcessInstance& exec );
+   static IsoStringList WindowIds();
+   void AdoptNewWindows( GraphNode& n, const IsoStringList& before, bool firstIsResult );
    void EvaluateOutput( GraphNode& n );
 };
 

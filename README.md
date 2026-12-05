@@ -1,6 +1,6 @@
 # ProcessGraph — a node-based pipeline module for PixInsight
 
-ProcessGraph lets you build processing pipelines as a node graph, like Blender's shader editor. Each node wraps an installed PixInsight process, such as HistogramTransformation, Curves, MultiscaleLinearTransform or PixelMath. You connect nodes into a pipeline. When you change a parameter, only that node and the nodes after it run again, and the result windows update in place.
+ProcessGraph lets you build processing pipelines as a node graph, like Blender's shader editor. Each node wraps an installed PixInsight process, such as HistogramTransformation, Curves, LRGBCombination or PixelMath. You connect nodes into a pipeline. When you change a parameter, only that node and the nodes after it run again, and the result windows update in place.
 
 ```
  [Source: M31] ──► [BackgroundNeutralization] ──► [HistogramTransformation] ──► [Output: M31_out]
@@ -10,53 +10,77 @@ ProcessGraph lets you build processing pipelines as a node graph, like Blender's
                                       [PixelMath: $T*(1-$in1) + ...] ──► [Output: blend]
 ```
 
+## Status
+
+ProcessGraph builds on Windows (MSVC 2022) and runs in PixInsight. These work and have been tested:
+
+* Building graphs: Source → process nodes → Output, with live recomputation of only the affected nodes when something changes.
+* Image-input sockets for processes that take several images. For example, LRGBCombination gets L, R, G and B inputs.
+* Processes that create their image instead of modifying one, such as ChannelCombination fed only by R, G and B inputs.
+* Saving a graph as a ProcessGraph process icon and opening it again.
+* Editing parameters in the ProcessGraph window. Processes whose own window is graphical, such as CurvesTransformation, are awkward to edit this way.
+
+* Extra output sockets for the images a process creates (ChannelExtraction, StarNet star images), including saving and reloading their links.
+
+This covers steps 1 to 3 of the roadmap below. The Linux/macOS `Makefile` has not been tried.
+
+## Using it
+
+* **Add nodes:** pick a process and click **Add Process**. If a node is selected, the new one is inserted after it and the existing connections are rerouted through it. **Add Icon** creates a node from a process icon in the workspace. Drag an image's view selector tab onto the canvas to add a Source, or use **+ Source** for the active image.
+* **Link:** drag from a `result` socket to an input socket. Grabbing a connected input picks up its link, as in Blender.
+* **Sockets:** a Process node has up to three kinds of input:
+  * `image` is the image the process runs on.
+  * Orange sockets are the process's own image parameters, such as the LRGBCombination channels. Connecting one sets that image and enables the channel.
+  * Blue `$in1..$inN` sockets (set their number with **Aux inputs**) replace the tokens `$in1`, `$in2`, … in every text parameter, e.g. a PixelMath expression `$T*0.7 + $in1*0.3`.
+* **Images a process creates** become extra output sockets on the right of the node (green), named after the image: ChannelExtraction gets `R`, `G`, `B`; StarNet with *create star image* gets `stars`; ImageIntegration gets `integration`, `rejection_low`, …. They appear after the node first runs and are remembered when the graph is saved. A node with nothing connected to `image` runs globally if the process allows it, so ImageIntegration can start a graph.
+* **Edit parameters:** select a Process node. Its parameters are listed in the inspector; select one to edit it with a slider, checkbox, drop-down or text box, depending on its type. Table parameters (LRGB channels, curve points, file lists, …) expand to one entry per cell, with **Add Row** / **Remove Row** for tables of variable length. **Default** resets a parameter. The graph recomputes 250 ms after you stop editing.
+* **The process's own window:** double-click a Process node (or click **Process Window**) to open the process's native window with the node's parameters. PCL can't read a native window's parameters back, so edits made there return through a process icon. The first new icon of that process that you create (by dragging the window's New Instance triangle onto the workspace) is linked to the node automatically. After that, dragging the triangle onto that icon updates the node. **Sync with icon** shows or changes the link.
+* **Proxy 1:2 / 1:4 / 1:8** downsamples the sources for fast interactive work. Settings that depend on image scale, such as wavelet layers or star sizes, behave differently on a proxy. Applying the instance always runs at full resolution.
+* **Output nodes** write to a named image window. Double-click one (or click **Publish**) to publish it now.
+* **Apply for real:** drag the New Instance triangle onto an image to run the graph on it (the Source marked **Target** reads that image, and the single Output replaces it, with normal undo). Alternatively, use the global-apply button (circle) to write all outputs.
+
 ## How it works
 
 | Piece | File | Role |
 |---|---|---|
 | Graph model + evaluator | `GraphModel.h/.cpp` | Holds the nodes and links. Checks for cycles, tracks which nodes need recomputing, caches results, and saves the graph as text. Has no UI code. |
 | Process | `ProcessGraphProcess.*`, `ProcessGraphParameters.*` | One string parameter, `graph`, holds the whole serialized pipeline. Instances therefore work like any other process: icons, projects, ProcessContainer and scripts all carry the graph with them. |
-| Instance | `ProcessGraphInstance.*` | **Apply to a view:** the Source node marked *target* reads that view, and the single Output node's result replaces it (full undo/history like any process). **Apply global:** every Output node writes to its named window. |
+| Instance | `ProcessGraphInstance.*` | **Apply to a view:** the Source node marked *target* reads that view, and the single Output node's result replaces it. **Apply global:** every Output node writes to its named window. |
 | Node editor | `GraphCanvas.*` | Custom-painted `pcl::Control` that draws nodes, sockets and Bézier links, and handles dragging, linking, panning and image drops. |
-| Interface | `ProcessGraphInterface.*` | Toolbar, canvas, node inspector with a generic parameter editor, live-update debounce timer, proxy resolution, and process-icon sync. |
+| Interface | `ProcessGraphInterface.*` | Toolbar, canvas, inspector with the parameter editor, live-update debounce timer, proxy resolution, and process-icon sync. |
 
-### How nodes run other processes
-* A Process node holds a `pcl::ProcessInstance`. PCL's own introspection API is enough to create one for any installed process (`ProcessInstance( Process( id ) )`), list its parameters (`Process::Parameters()` / `ProcessParameter`), read and write them (`ParameterValue` / `SetParameterValue`), and run it (`ExecuteOn( View& )`).
-* Each node's result is a **hidden `ImageWindow`** (`_PG<graph>_N<node>`) that is never shown. Running a node copies its input into a fresh hidden window, so no undo history builds up, and then calls `ExecuteOn( view, false /*no swap file*/ )`. Arbitrary processes can only run on a view, which is why the windows exist.
-* **Recomputing only what changed:** every node has a `dirty` flag. Editing a node or a link calls `MarkDirty( node )`, which marks that node and everything after it. Evaluation works backwards from each Output node and reuses the cached result of any clean node.
-* **Multiple inputs:** socket 0 is the image the process runs on. Sockets `$in1..$inN` are extra inputs. Before a node runs, their hidden view ids replace the tokens `$in1`, `$in2`, … in *every string parameter* of the instance, including string columns of tables. This makes PixelMath (`$T*0.7 + $in1*0.3`), reference-image parameters, mask ids and similar work without any per-process code.
-* **Saving:** each node stores its parameters as `ProcessInstance::ToSource("JavaScript")` and loads them back with `ProcessInstance::FromSource()`. This is the same mechanism process icons use, so it survives process version updates.
-
-## Using it
-
-* **Add nodes:** pick a process and click **Add Process**. If a node is selected, the new one is inserted after it and the existing connections are rerouted through it. **Add Icon** creates a node from a process icon in the workspace. Drag an image's view selector tab onto the canvas to add a Source.
-* **Link:** drag from a `result` socket to an input socket. Grabbing a connected input picks up its link, as in Blender.
-* **Edit:** select a node. Its parameters appear in the inspector. Numbers get a slider when they have a range, and there are toggles for on/off values, drop-downs for fixed choices and text boxes for text. Moving a slider recomputes the graph 250 ms after you stop.
-* **Table parameters** (curves points, ImageIntegration file lists, …) can't be edited in the inspector. To edit them, double-click the node to open the process's own window, drag its *New Instance* triangle onto a process icon, and tick **Sync with icon** on the node. The icon is checked every second, and any change triggers a recompute.
-* **Proxy 1:2 / 1:4 / 1:8** downsamples the sources for fast interactive work. Settings that depend on image scale, such as wavelet layers or star sizes, behave differently on a proxy. Applying the instance always runs at full resolution.
-* **Run it for real:** drag the blue New Instance triangle onto an image to apply it to a view, or use the global-apply button (circle) to write all outputs.
+* **Nodes run any process generically.** A Process node holds a `pcl::ProcessInstance` and uses PCL's introspection API (`Process::Parameters()`, `ProcessParameter`) to list, edit and save its parameters. No process is hard-coded; image-input sockets are found from parameter names (`id` table columns, `*ViewId`, `reference*Image`, …).
+* **Intermediate results** live in hidden image windows (`_PG<graph>_N<node>`) that are never shown. Each evaluation of a node copies its input into a fresh hidden window and runs the process on it without a swap file, so no undo history builds up.
+* **Recomputing only what changed:** every node has a `dirty` flag. Editing a node or a link marks that node and everything after it. Evaluation works backwards from each Output node and reuses the cached result of any clean node.
+* **Processes that create images:** the node compares the list of image windows before and after running the process. When `image` is not connected, the process runs globally and the first new window becomes the node's result. Every other new window becomes an extra output socket, hidden and renamed like the other working images.
+* **Saving:** node parameters are stored as explicit values (scalars, table sizes and table cells) inside the `graph` parameter (format `#ProcessGraph 4`). Parameters a process no longer has are skipped, so graphs survive process updates. Graphs saved by older versions still load.
 
 ## Building
 
-1. Install the PCL SDK: clone `https://gitlab.com/pixinsight/PCL` and set `PCLDIR`, `PCLBINDIR`, `PCLLIBDIR`, `PCLINCDIR` and `PCLSRCDIR` as described in its README.
-2. Copy this folder to `$PCLSRCDIR/modules/processes/contrib/ProcessGraph` (anywhere works, but this matches the other modules).
-3. In PixInsight, run the **Makefile Generator** script (*Script ▸ Development ▸ MakefileGenerator*). Point it at the folder and generate makefiles or projects for your platform: g++ makefile, Xcode, or a VS project.
-4. Build. The output is `ProcessGraph-pxm.so` / `.dylib` / `.dll`.
-5. Copy `rsc/icons/ProcessGraph.svg` to PixInsight's module icons folder (the location `@module_icons_dir` points to).
-6. Install the module in PixInsight with *Process ▸ Modules ▸ Install Modules*. Unsigned modules need code signing turned off or a developer signature (see PixInsight's module signing docs).
+You need the PCL SDK: clone `https://gitlab.com/pixinsight/PCL` and set `PCLDIR`, `PCLINCDIR`, `PCLSRCDIR`, `PCLLIBDIR64` and `PCLBINDIR64` as described in its README.
 
-## Status — what to check first
+**Windows (MSVC 2022):**
 
-This code has **not been compiled yet**. It was written against the PCL API reference, and these are the calls most likely to need small fixes:
+1. The first time, run `build-windows.bat deps`. The PCL repository ships no prebuilt libraries, so this builds `PCL-pxi.lib` and the third-party libraries (lcms, lz4, zlib, zstd) into `%PCLLIBDIR64%`.
+2. Run `build-windows.bat`. The output is `build\ProcessGraph-pxm.dll`, plus a `.map` file used for crash analysis.
 
-* `ImageWindow::Regenerate()`, `ZoomToFit()`, and `View::Lock()/Unlock()` when updating an output window in place (`GraphModel.cpp → Publish`).
-* Running other processes (`ProcessInstance::ExecuteOn`) **from inside** `ProcessGraphInstance::ExecuteOn`. This is the same pattern ProcessContainer uses. If the core refuses it, run the graph from `ExecuteGlobal` and copy the result into the target afterwards.
-* `ProcessParameter::EnumerationElements()` element field names (`.id`, `.value`) and `TreeBox::node_navigation_event_handler`.
-* `VectorGraphics` overloads (`DrawCircle`, `DrawText` with doubles).
+The compiler flags match PCL's own Visual Studio projects. In particular, PCL and the module must both be built with `/EHa`; a build with `/EHsc` crashes in PixInsight.
 
-## Known limitations / next steps
+**Linux / macOS:** `make` (or `make debug`); output in `build/`. `make install` copies the module into `$PCLBINDIR64` and the icon into PixInsight's icons folder. If the build files drift from PCL's flags, regenerate them with PixInsight's *Script ▸ Development ▸ MakefileGenerator*.
 
-* Processes that **create new images** instead of changing their target (ChannelExtraction, ChannelCombination, ImageIntegration, StarNet with "create star image") are not captured yet. A natural extension is a node mode that compares `ImageWindow::AllWindows()` before and after running and adopts the new windows as extra outputs.
-* Hidden working windows may still show up in the View Explorer and in view lists.
-* There's no undo for graph edits yet. Because the whole graph is a single string, a simple undo stack of `Serialize()` snapshots would do it.
-* Possible next steps: zoom (mouse wheel), frame and reroute nodes, grouping nodes into reusable groups, and a thumbnail preview drawn on each node from its cached image (`ImageVariant` → `Bitmap`).
+**Installing in PixInsight:**
+
+1. Copy `rsc/icons/ProcessGraph.svg` to PixInsight's module icons folder (where `@module_icons_dir` points).
+2. Sign the module, or enable loading unsigned modules (see PixInsight's module signing docs).
+3. Install it with *Process ▸ Modules ▸ Install Modules*. Restart PixInsight to load a rebuilt module.
+
+## Roadmap
+
+1. ~~Compile and load in PixInsight.~~ Done.
+2. ~~Smoke test: Source → process → Output with live updates.~~ Done.
+3. ~~Processes that create several new images (ChannelExtraction, ImageIntegration, StarNet "create star image"): one output socket per new image.~~ Done.
+3b. Better editing for processes with graphical windows (CurvesTransformation and similar).
+4. Undo/redo for graph edits (a stack of serialized graph snapshots).
+5. Canvas: mouse-wheel zoom, box select, frames and reroute nodes, thumbnails of each node's cached image.
+6. Node groups (sub-graphs), and saving reusable groups.
+7. Hide the working windows from the View Explorer and view lists, if PCL allows it.

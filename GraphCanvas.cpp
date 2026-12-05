@@ -39,6 +39,7 @@ static RGBA LinkColor()       { return RGBAColor( 200, 200, 120 ); }
 static RGBA SocketColor()     { return RGBAColor( 199, 199,  41 ); }
 static RGBA AuxSocketColor()  { return RGBAColor(  99, 150, 220 ); }
 static RGBA ImageInputSocketColor() { return RGBAColor( 230, 140, 60 ); }
+static RGBA CreatedSocketColor()    { return RGBAColor( 120, 200, 150 ); }
 static RGBA DirtyColor()      { return RGBAColor( 240, 200,  60 ); }
 static RGBA CleanColor()      { return RGBAColor(  90, 200, 110 ); }
 
@@ -111,7 +112,7 @@ DPoint GraphCanvas::ToScreen( const DPoint& p ) const
 
 DRect GraphCanvas::NodeRect( const GraphNode& n ) const
 {
-   double h = HEADER_H + SUB_H + Max( 1, n.NumberOfInputs() )*ROW_H + 6;
+   double h = HEADER_H + SUB_H + Max( 1, Max( n.NumberOfInputs(), n.NumberOfOutputs() ) )*ROW_H + 6;
    return DRect( n.pos.x, n.pos.y, n.pos.x + NODE_W, n.pos.y + h );
 }
 
@@ -120,9 +121,9 @@ DPoint GraphCanvas::InSocket( const GraphNode& n, int socket ) const
    return DPoint( n.pos.x, n.pos.y + HEADER_H + SUB_H + ROW_H*socket + ROW_H/2 );
 }
 
-DPoint GraphCanvas::OutSocket( const GraphNode& n ) const
+DPoint GraphCanvas::OutSocket( const GraphNode& n, int socket ) const
 {
-   return DPoint( n.pos.x + NODE_W, n.pos.y + HEADER_H + SUB_H + ROW_H/2 );
+   return DPoint( n.pos.x + NODE_W, n.pos.y + HEADER_H + SUB_H + ROW_H*socket + ROW_H/2 );
 }
 
 int GraphCanvas::HitNode( const DPoint& p ) const
@@ -137,15 +138,16 @@ int GraphCanvas::HitNode( const DPoint& p ) const
    return -1;
 }
 
-bool GraphCanvas::HitOutSocket( const DPoint& p, int& node ) const
+bool GraphCanvas::HitOutSocket( const DPoint& p, int& node, int& socket ) const
 {
    if ( m_graph == nullptr )
       return false;
    for ( const auto& n : m_graph->Nodes() )
-      if ( n->kind != NodeKind::Output )
-         if ( p.DistanceTo( OutSocket( *n ) ) <= SOCKET_R + 4 )
+      for ( int k = 0; k < n->NumberOfOutputs(); ++k )
+         if ( p.DistanceTo( OutSocket( *n, k ) ) <= SOCKET_R + 4 )
          {
             node = n->id;
+            socket = k;
             return true;
          }
    return false;
@@ -219,7 +221,7 @@ void GraphCanvas::e_Paint( Control& sender, const pcl::Rect& /*updateRect*/ )
       const GraphNode* a = m_graph->Node( l.fromNode );
       const GraphNode* b = m_graph->Node( l.toNode );
       if ( a != nullptr && b != nullptr )
-         DrawBezier( G, ToScreen( OutSocket( *a ) ), ToScreen( InSocket( *b, l.toSocket ) ) );
+         DrawBezier( G, ToScreen( OutSocket( *a, l.fromSocket ) ), ToScreen( InSocket( *b, l.toSocket ) ) );
    }
 
    // Link being dragged.
@@ -229,7 +231,7 @@ void GraphCanvas::e_Paint( Control& sender, const pcl::Rect& /*updateRect*/ )
       if ( a != nullptr )
       {
          G.SetPen( Pen( SelectColor(), float( 2*s ) ) );
-         DrawBezier( G, ToScreen( OutSocket( *a ) ), ToScreen( m_mouse ) );
+         DrawBezier( G, ToScreen( OutSocket( *a, m_dragSocket ) ), ToScreen( m_mouse ) );
       }
    }
 
@@ -293,15 +295,16 @@ void GraphCanvas::e_Paint( Control& sender, const pcl::Rect& /*updateRect*/ )
          G.DrawText( c.x + (SOCKET_R + 6)*s, c.y - font.Height()/2.0 + ascent, name );
       }
 
-      // Output socket.
-      if ( n.kind != NodeKind::Output )
+      // Output sockets: result, then images the process created.
+      for ( int k = 0; k < n.NumberOfOutputs(); ++k )
       {
-         DPoint c = ToScreen( OutSocket( n ) );
+         DPoint c = ToScreen( OutSocket( n, k ) );
+         bool produced = k == 0 || (k-1 < int( n.extraOwned.Length() ) && !n.extraOwned[k-1].IsNull());
          G.SetPen( Pen( BorderColor(), float( s ) ) );
-         G.SetBrush( Brush( SocketColor() ) );
+         G.SetBrush( Brush( (k == 0) ? SocketColor() : CreatedSocketColor() ) );
          G.DrawCircle( c.x, c.y, SOCKET_R*s );
-         String name = "result";
-         G.SetPen( Pen( TextColor() ) );
+         String name = n.OutputName( k );
+         G.SetPen( Pen( (produced || n.dirty) ? TextColor() : SubTextColor() ) );
          G.DrawText( c.x - (SOCKET_R + 6)*s - font.Width( name ), c.y - font.Height()/2.0 + ascent, name );
       }
    }
@@ -335,10 +338,11 @@ void GraphCanvas::e_MousePress( Control& /*sender*/, const pcl::Point& pos, int 
       return;
 
    int node, socket;
-   if ( HitOutSocket( p, node ) )
+   if ( HitOutSocket( p, node, socket ) )
    {
       m_drag = Drag::Link;
       m_dragNode = node;
+      m_dragSocket = socket;
    }
    else if ( HitInSocket( p, node, socket ) )
    {
@@ -347,6 +351,7 @@ void GraphCanvas::e_MousePress( Control& /*sender*/, const pcl::Point& pos, int 
       {
          m_drag = Drag::Link;
          m_dragNode = l->fromNode;
+         m_dragSocket = l->fromSocket;
          m_graph->Disconnect( node, socket );
          m_owner.GraphEdited();
       }
@@ -427,7 +432,7 @@ void GraphCanvas::e_MouseRelease( Control& /*sender*/, const pcl::Point& pos, in
       int node, socket;
       if ( HitInSocket( ToLogical( pos ), node, socket ) )
       {
-         if ( m_graph->Connect( m_dragNode, node, socket ) )
+         if ( m_graph->Connect( m_dragNode, node, socket, m_dragSocket ) )
             m_owner.GraphEdited();
          else
             m_owner.ShowStatus( "Cannot connect: the link would create a cycle or is invalid." );
@@ -437,8 +442,6 @@ void GraphCanvas::e_MouseRelease( Control& /*sender*/, const pcl::Point& pos, in
    {
       if ( m_moved )
          m_owner.LayoutEdited();
-      else
-         m_owner.NodeClicked( m_dragNode );
    }
 
    Update();
@@ -448,12 +451,9 @@ void GraphCanvas::e_MouseDoubleClick( Control& /*sender*/, const pcl::Point& pos
 {
    if ( m_owner.IsBusy() ) // evaluation in progress (it pumps GUI events)
       return;
-   // Process nodes already open their window on a single click.
    int node = HitNode( ToLogical( pos ) );
    if ( node >= 0 )
-      if ( const GraphNode* n = (m_graph != nullptr) ? m_graph->Node( node ) : nullptr )
-         if ( n->kind != NodeKind::Process )
-            m_owner.NodeActivated( node );
+      m_owner.NodeActivated( node );
 }
 
 void GraphCanvas::e_KeyPress( Control& /*sender*/, int key, unsigned /*modifiers*/, bool& wantsKey )

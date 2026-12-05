@@ -179,6 +179,8 @@ void ProcessGraphInterface::ImportGraph( const String& graph )
    }
    m_selected = -1;
    m_watchNode = -1;
+   m_dirtyAfterBusy.clear();
+   m_paramGraphNode = -2; // node ids may be reused by the new graph: rebuild the tree
    UpdateControls();
    ScheduleRecompute();
 }
@@ -206,19 +208,14 @@ void ProcessGraphInterface::NodeSelected( int id )
    UpdateInspector();
 }
 
-void ProcessGraphInterface::NodeClicked( int id )
-{
-   GraphNode* n = m_graph.Node( id );
-   if ( n != nullptr && n->kind == NodeKind::Process )
-      OpenNativeInterface( *n );
-}
-
 void ProcessGraphInterface::NodeActivated( int id )
 {
    GraphNode* n = m_graph.Node( id );
-   if ( n == nullptr )
+   if ( n == nullptr || m_busy )
       return;
-   if ( n->kind == NodeKind::Output && !m_busy )
+   if ( n->kind == NodeKind::Process )
+      OpenNativeInterface( *n );
+   else if ( n->kind == NodeKind::Output )
    {
       String viewId( n->viewId );
       m_busy = true;
@@ -331,6 +328,15 @@ void ProcessGraphInterface::Recompute()
 // Called after every evaluation: applies work deferred while busy.
 void ProcessGraphInterface::FinishBusy()
 {
+   // Parameters edited during the evaluation: the evaluation may have marked
+   // those nodes clean after the edit, so mark them dirty again now.
+   if ( !m_dirtyAfterBusy.empty() )
+   {
+      for ( int id : m_dirtyAfterBusy )
+         m_graph.MarkDirty( id );
+      m_dirtyAfterBusy.clear();
+      ScheduleRecompute();
+   }
    if ( m_hasPendingImport )
    {
       m_hasPendingImport = false;
@@ -355,7 +361,7 @@ void ProcessGraphInterface::PlaceAndWire( int newId, bool wireFromSelected )
       // (insert-in-chain, like Blender's drop-on-link).
       std::vector<GraphLink> downstream;
       for ( const GraphLink& l : m_graph.Links() )
-         if ( l.fromNode == s->id )
+         if ( l.fromNode == s->id && l.fromSocket == 0 ) // reroute the main result only
             downstream.push_back( l );
       m_graph.Connect( s->id, newId, 0 );
       if ( n->kind != NodeKind::Output )
@@ -477,9 +483,420 @@ void ProcessGraphInterface::PollIcons()
       }
    if ( changed )
    {
+      m_paramGraphNode = -2; // show the icon's parameters
+      UpdateInspector();
       SyncInstance();
       GUI->Canvas.Update();
       ScheduleRecompute();
+   }
+}
+
+// ----------------------------------------------------------------------------
+// Parameter editor
+//
+// Edits the node's own ProcessInstance with the generic introspection API.
+// Every core call uses an explicit row: ScalarParameterRow (0) for scalars,
+// the table row for table cells (see GraphModel.h). Only ids obtained from
+// Process::Parameters() / TableColumns() reach the core, since every failed
+// core call pops up an error dialog.
+// ----------------------------------------------------------------------------
+
+static const size_type MaxTableRowsShown = 64;
+
+static ProcessParameter EntryParameter( const pcl::Process& P, const IsoString& param, const IsoString& column )
+{
+   if ( column.IsEmpty() )
+      return ProcessParameter( P, param );
+   return ProcessParameter( ProcessParameter( P, param ), column );
+}
+
+// Numeric range of a parameter, if it is small enough for a slider.
+static bool SliderRange( const ProcessParameter& p, double& lo, double& hi )
+{
+   p.GetNumericRange( lo, hi );
+   return lo < hi && lo > -1.0e7 && hi < 1.0e7;
+}
+
+static String ParamValueText( const ProcessInstance& inst, const ProcessParameter& p, size_type row )
+{
+   if ( p.IsBlock() )
+      return String().Format( "<%u bytes>", unsigned( inst.ParameterValue( p, row ).ToByteArray().Length() ) );
+   Variant v = inst.ParameterValue( p, row );
+   if ( !v.IsValid() )
+      return String();
+   if ( p.IsBoolean() )
+      return v.ToBool() ? "true" : "false";
+   if ( p.IsEnumeration() )
+   {
+      int x = v.ToInt();
+      for ( const ProcessParameter::EnumerationElement& e : p.EnumerationElements() )
+         if ( e.value == x )
+            return String( e.id );
+      return String( x );
+   }
+   if ( p.IsReal() )
+   {
+      int prec = p.Precision();
+      return (prec >= 0 && prec <= 15) ? String().Format( "%.*f", prec, v.ToDouble() )
+                                       : String().Format( "%.8g", v.ToDouble() );
+   }
+   if ( p.IsNumeric() )
+      return String().Format( "%lld", (long long)v.ToInt64() );
+   String s = v.ToString();
+   s.ReplaceString( "\n", " " );
+   if ( s.Length() > 120 )
+      s = s.Left( 117 ) + "...";
+   return s;
+}
+
+GraphNode* ProcessGraphInterface::ParamGraphNode() const
+{
+   GraphNode* n = (m_paramGraphNode >= 0) ? m_graph.Node( m_paramGraphNode ) : nullptr;
+   return (n != nullptr && n->kind == NodeKind::Process && n->instance && !n->instance->IsNull()) ? n : nullptr;
+}
+
+const ProcessGraphInterface::ParamEntry* ProcessGraphInterface::CurrentParamEntry() const
+{
+   return (m_paramCurrent >= 0 && m_paramCurrent < int( m_paramEntries.Length() )) ? &m_paramEntries[m_paramCurrent] : nullptr;
+}
+
+void ProcessGraphInterface::RebuildParamTree()
+{
+   if ( GUI == nullptr )
+      return;
+
+   // Keep the current entry when the same node is rebuilt (icon sync, row changes).
+   GraphNode* sel = SelectedNode();
+   int shown = (sel != nullptr && sel->kind == NodeKind::Process) ? sel->id : -1;
+   ParamEntry keep;
+   bool keepCurrent = false;
+   if ( const ParamEntry* e = CurrentParamEntry() )
+      if ( shown == m_paramGraphNode || m_paramGraphNode == -2 )
+      {
+         keep = *e;
+         keepCurrent = true;
+      }
+
+   bool wasUpdating = m_updating;
+   m_updating = true;
+
+   TreeBox& T = GUI->Params_TreeBox;
+   T.DisableUpdates();
+   T.Clear();
+   m_paramEntries.Clear();
+   m_paramNodes.clear();
+   m_paramCurrent = -1;
+   m_paramGraphNode = shown;
+
+   TreeBox::Node* current = nullptr;
+   GraphNode* n = ParamGraphNode();
+   if ( n != nullptr )
+   {
+      const RGBA readOnlyColor = RGBAColor( 128, 128, 128 );
+      auto addEntry = [&]( TreeBox::Node* node, const ParamEntry& e )
+      {
+         m_paramEntries.Add( e );
+         m_paramNodes.push_back( node );
+         if ( keepCurrent && e.param == keep.param && e.column == keep.column && e.row == keep.row && e.isTable == keep.isTable )
+            current = node;
+      };
+
+      try
+      {
+         const ProcessInstance& inst = *n->instance;
+         pcl::Process P = inst.ParentProcess();
+         for ( const ProcessParameter& p : P.Parameters() )
+         {
+            TreeBox::Node* node = new TreeBox::Node( T );
+            node->SetText( 0, String( p.Id() ) );
+            String description = p.Description();
+            if ( !description.IsEmpty() )
+               node->SetToolTip( 0, description );
+
+            if ( p.IsTable() )
+            {
+               size_type rows = inst.TableRowCount( p );
+               node->SetText( 1, String().Format( "(table, %u row%s)", unsigned( rows ), (rows == 1) ? "" : "s" ) );
+               ParamEntry te;
+               te.param = p.Id();
+               te.isTable = true;
+               addEntry( node, te );
+
+               ProcessParameter::parameter_list columns = p.TableColumns();
+               size_type shownRows = Min( rows, MaxTableRowsShown );
+               for ( size_type r = 0; r < shownRows; ++r )
+                  for ( const ProcessParameter& c : columns )
+                  {
+                     TreeBox::Node* cell = new TreeBox::Node( *node, -1 );
+                     cell->SetText( 0, String().Format( "[%u] ", unsigned( r ) ) + String( c.Id() ) );
+                     cell->SetText( 1, ParamValueText( inst, c, r ) );
+                     if ( c.IsReadOnly() )
+                     {
+                        cell->SetTextColor( 0, readOnlyColor );
+                        cell->SetTextColor( 1, readOnlyColor );
+                     }
+                     ParamEntry ce;
+                     ce.param = p.Id();
+                     ce.column = c.Id();
+                     ce.row = int( r );
+                     addEntry( cell, ce );
+                  }
+               if ( rows > shownRows )
+               {
+                  TreeBox::Node* more = new TreeBox::Node( *node, -1 );
+                  more->SetText( 0, String().Format( "(%u more rows)", unsigned( rows - shownRows ) ) );
+                  addEntry( more, te );
+               }
+               node->Expand( m_expandedTables.Contains( p.Id() ) );
+            }
+            else
+            {
+               node->SetText( 1, ParamValueText( inst, p, ScalarParameterRow ) );
+               if ( p.IsReadOnly() )
+               {
+                  node->SetTextColor( 0, readOnlyColor );
+                  node->SetTextColor( 1, readOnlyColor );
+               }
+               ParamEntry se;
+               se.param = p.Id();
+               addEntry( node, se );
+            }
+         }
+      }
+      catch ( Exception& x )
+      {
+         ShowStatus( "Cannot read the parameters: " + x.Message() );
+      }
+   }
+
+   T.AdjustColumnWidthToContents( 0 );
+   if ( current != nullptr )
+   {
+      T.SetCurrentNode( current );
+      for ( size_type i = 0; i < m_paramNodes.size(); ++i )
+         if ( m_paramNodes[i] == current )
+            m_paramCurrent = int( i );
+   }
+   T.EnableUpdates();
+
+   m_updating = wasUpdating;
+   UpdateParamEditor();
+}
+
+void ProcessGraphInterface::UpdateParamEditor()
+{
+   if ( GUI == nullptr )
+      return;
+
+   bool wasUpdating = m_updating;
+   m_updating = true;
+
+   GUI->ParamSlider_Control.Hide();
+   GUI->ParamNumber_Edit.Hide();
+   GUI->ParamBool_CheckBox.Hide();
+   GUI->ParamEnum_ComboBox.Hide();
+   GUI->ParamText_Edit.Hide();
+   GUI->ParamInfo_Label.Hide();
+   GUI->ParamReset_PushButton.Hide();
+   GUI->AddRow_PushButton.Hide();
+   GUI->RemoveRow_PushButton.Hide();
+   GUI->ParamName_Label.SetText( "Select a parameter" );
+   GUI->ParamName_Label.SetToolTip( String() );
+
+   GraphNode* n = ParamGraphNode();
+   const ParamEntry* e = CurrentParamEntry();
+   if ( n != nullptr && e != nullptr )
+   {
+      try
+      {
+         const ProcessInstance& inst = *n->instance;
+         pcl::Process P = inst.ParentProcess();
+
+         // Table row controls: on the table header and on its cells.
+         ProcessParameter table( P, e->param );
+         if ( table.IsTable() )
+         {
+            size_type minRows = 0, maxRows = 0;
+            table.GetLengthLimits( minRows, maxRows );
+            size_type rows = inst.TableRowCount( table );
+            if ( !table.IsReadOnly() && minRows != maxRows )
+            {
+               GUI->AddRow_PushButton.Show();
+               GUI->AddRow_PushButton.Enable( rows < maxRows );
+               GUI->RemoveRow_PushButton.Show();
+               GUI->RemoveRow_PushButton.Enable( rows > minRows && rows > 0 );
+               GUI->AddRow_PushButton.SetToolTip( (e->row >= 0) ? "<p>Insert a row before this row.</p>"
+                                                                 : "<p>Append a row with default values.</p>" );
+               GUI->RemoveRow_PushButton.SetToolTip( (e->row >= 0) ? "<p>Remove this row.</p>"
+                                                                    : "<p>Remove the last row.</p>" );
+            }
+         }
+
+         if ( e->isTable )
+         {
+            GUI->ParamName_Label.SetText( String( e->param ) );
+         }
+         else
+         {
+            ProcessParameter p = EntryParameter( P, e->param, e->column );
+            size_type row = (e->row >= 0) ? size_type( e->row ) : ScalarParameterRow;
+            GUI->ParamName_Label.SetText( (e->row >= 0) ? String( e->param ) + String().Format( "[%d].", e->row ) + String( e->column )
+                                                        : String( e->param ) );
+            GUI->ParamName_Label.SetToolTip( p.Description() );
+
+            if ( p.IsReadOnly() || p.IsBlock() )
+            {
+               GUI->ParamInfo_Label.SetText( ParamValueText( inst, p, row ) + (p.IsReadOnly() ? "  (read-only)" : "  (binary, not editable)") );
+               GUI->ParamInfo_Label.Show();
+            }
+            else
+            {
+               Variant v = inst.ParameterValue( p, row );
+               if ( p.IsBoolean() )
+               {
+                  GUI->ParamBool_CheckBox.SetChecked( v.ToBool() );
+                  GUI->ParamBool_CheckBox.Show();
+               }
+               else if ( p.IsEnumeration() )
+               {
+                  GUI->ParamEnum_ComboBox.Clear();
+                  m_enumValues.Clear();
+                  int x = v.ToInt(), currentItem = -1;
+                  for ( const ProcessParameter::EnumerationElement& el : p.EnumerationElements() )
+                  {
+                     if ( el.value == x )
+                        currentItem = int( m_enumValues.Length() );
+                     GUI->ParamEnum_ComboBox.AddItem( String( el.id ) );
+                     m_enumValues.Add( el.value );
+                  }
+                  if ( currentItem >= 0 )
+                     GUI->ParamEnum_ComboBox.SetCurrentItem( currentItem );
+                  GUI->ParamEnum_ComboBox.Show();
+               }
+               else if ( p.IsNumeric() )
+               {
+                  double lo, hi;
+                  int prec = p.IsReal() ? ((p.Precision() >= 0) ? Min( p.Precision(), 15 ) : 8) : 0;
+                  NumericEdit* edit;
+                  if ( SliderRange( p, lo, hi ) )
+                  {
+                     NumericControl& c = GUI->ParamSlider_Control;
+                     double steps = p.IsReal() ? 1000.0 : Min( hi - lo, 1000.0 );
+                     c.slider.SetRange( 0, Max( 1, int( steps ) ) );
+                     edit = &c;
+                  }
+                  else
+                  {
+                     p.GetNumericRange( lo, hi );
+                     edit = &GUI->ParamNumber_Edit;
+                  }
+                  edit->SetReal( p.IsReal() );
+                  edit->SetPrecision( prec );
+                  edit->SetRange( lo, hi );
+                  edit->SetValue( v.ToDouble() );
+                  edit->Show();
+               }
+               else // string
+               {
+                  GUI->ParamText_Edit.SetText( v.ToString() );
+                  GUI->ParamText_Edit.Show();
+               }
+
+               if ( e->row < 0 )
+                  GUI->ParamReset_PushButton.Show();
+            }
+         }
+      }
+      catch ( Exception& x )
+      {
+         GUI->ParamInfo_Label.SetText( x.Message() );
+         GUI->ParamInfo_Label.Show();
+      }
+   }
+
+   m_updating = wasUpdating;
+}
+
+// Writes the edited value of the current parameter into the node's instance.
+void ProcessGraphInterface::ApplyParamValue( const Variant& value )
+{
+   GraphNode* n = ParamGraphNode();
+   const ParamEntry* e = CurrentParamEntry();
+   if ( n == nullptr || e == nullptr || e->isTable )
+      return;
+   try
+   {
+      ProcessParameter p = EntryParameter( n->instance->ParentProcess(), e->param, e->column );
+      size_type row = (e->row >= 0) ? size_type( e->row ) : ScalarParameterRow;
+      if ( p.IsReadOnly() )
+         return;
+      // Edits also complete on focus loss: ignore non-changes.
+      Variant old = n->instance->ParameterValue( p, row );
+      if ( old.IsValid() )
+         if ( p.IsString() ? old.ToString() == value.ToString() : old.ToDouble() == value.ToDouble() )
+            return;
+      if ( !n->instance->SetParameterValue( value, p, row ) )
+      {
+         ShowStatus( String( p.Id() ) + ": the process rejected this value." );
+         UpdateParamEditor(); // show the value actually stored
+         return;
+      }
+      m_paramNodes[m_paramCurrent]->SetText( 1, ParamValueText( *n->instance, p, row ) );
+      ParamsChanged( *n );
+   }
+   catch ( Exception& x )
+   {
+      ShowStatus( x.Message() );
+      UpdateParamEditor();
+   }
+}
+
+// A node's parameters were edited in the inspector.
+void ProcessGraphInterface::ParamsChanged( GraphNode& n )
+{
+   // An evaluation (which pumps GUI events) may be running: it uses a clone of
+   // the instance, so editing it is safe, but the node must be marked dirty
+   // again once the evaluation is over.
+   if ( m_busy )
+      m_dirtyAfterBusy.push_back( n.id );
+   else
+      m_graph.MarkDirty( n.id );
+   SyncInstance();
+   GUI->Canvas.Update();
+   ScheduleRecompute();
+}
+
+void ProcessGraphInterface::ChangeTableRows( bool insert )
+{
+   GraphNode* n = ParamGraphNode();
+   const ParamEntry* e = CurrentParamEntry();
+   if ( n == nullptr || e == nullptr )
+      return;
+   try
+   {
+      ProcessParameter table( n->instance->ParentProcess(), e->param );
+      if ( !table.IsTable() )
+         return;
+      size_type rows = n->instance->TableRowCount( table );
+      bool ok;
+      if ( insert )
+         ok = ProcessGraph::InsertTableRow( *n->instance, table, (e->row >= 0) ? size_type( e->row ) : rows );
+      else
+         ok = rows > 0 && ProcessGraph::RemoveTableRow( *n->instance, table, (e->row >= 0) ? size_type( e->row ) : rows-1 );
+      if ( !ok )
+      {
+         ShowStatus( String( table.Id() ) + ": the table row count cannot be changed." );
+         return;
+      }
+      if ( !m_expandedTables.Contains( table.Id() ) )
+         m_expandedTables << table.Id();
+      m_paramGraphNode = -2; // rebuild, keeping the current entry
+      RebuildParamTree();
+      ParamsChanged( *n );
+   }
+   catch ( Exception& x )
+   {
+      ShowStatus( x.Message() );
    }
 }
 
@@ -577,6 +994,10 @@ void ProcessGraphInterface::UpdateInspector()
       GUI->Inspector_GroupBox.SetTitle( "Node" );
 
    m_updating = false;
+
+   int shown = (n != nullptr && n->kind == NodeKind::Process) ? n->id : -1;
+   if ( shown != m_paramGraphNode )
+      RebuildParamTree();
 }
 
 // ----------------------------------------------------------------------------
@@ -789,6 +1210,107 @@ void ProcessGraphInterface::e_Timer( Timer& sender )
       PollIcons();
 }
 
+// Parameter editor handlers. Unlike the graph-structure handlers these also
+// work during an evaluation: see ParamsChanged().
+
+void ProcessGraphInterface::e_ParamCurrentNode( TreeBox& sender, TreeBox::Node& current, TreeBox::Node& /*oldCurrent*/ )
+{
+   if ( m_updating )
+      return;
+   m_paramCurrent = -1;
+   for ( size_type i = 0; i < m_paramNodes.size(); ++i )
+      if ( m_paramNodes[i] == &current )
+         m_paramCurrent = int( i );
+   UpdateParamEditor();
+}
+
+void ProcessGraphInterface::e_ParamNodeExpanded( TreeBox& sender, TreeBox::Node& node )
+{
+   if ( m_updating )
+      return;
+   for ( size_type i = 0; i < m_paramNodes.size(); ++i )
+      if ( m_paramNodes[i] == &node && m_paramEntries[i].isTable )
+      {
+         const IsoString& id = m_paramEntries[i].param;
+         if ( node.IsExpanded() )
+         {
+            if ( !m_expandedTables.Contains( id ) )
+               m_expandedTables << id;
+         }
+         else
+            m_expandedTables.Remove( id );
+         break;
+      }
+}
+
+void ProcessGraphInterface::e_ParamValueUpdated( NumericEdit& sender, double value )
+{
+   if ( m_updating )
+      return;
+   const ParamEntry* e = CurrentParamEntry();
+   GraphNode* n = ParamGraphNode();
+   if ( e == nullptr || n == nullptr || e->isTable )
+      return;
+   try
+   {
+      ProcessParameter p = EntryParameter( n->instance->ParentProcess(), e->param, e->column );
+      if ( p.IsReal() )
+         ApplyParamValue( Variant( value ) );
+      else
+         ApplyParamValue( Variant( int64( Round( value ) ) ) );
+   }
+   catch ( Exception& x )
+   {
+      ShowStatus( x.Message() );
+   }
+}
+
+void ProcessGraphInterface::e_ParamClick( Button& sender, bool checked )
+{
+   if ( m_updating )
+      return;
+   if ( sender == GUI->ParamBool_CheckBox )
+      ApplyParamValue( Variant( checked ) );
+   else if ( sender == GUI->AddRow_PushButton )
+      ChangeTableRows( true );
+   else if ( sender == GUI->RemoveRow_PushButton )
+      ChangeTableRows( false );
+   else if ( sender == GUI->ParamReset_PushButton )
+   {
+      GraphNode* n = ParamGraphNode();
+      const ParamEntry* e = CurrentParamEntry();
+      if ( n != nullptr && e != nullptr && !e->isTable && e->row < 0 )
+         try
+         {
+            Variant v = ProcessParameter( n->instance->ParentProcess(), e->param ).DefaultValue();
+            if ( v.IsValid() )
+            {
+               ApplyParamValue( v );
+               UpdateParamEditor();
+            }
+         }
+         catch ( Exception& x )
+         {
+            ShowStatus( x.Message() );
+         }
+   }
+}
+
+void ProcessGraphInterface::e_ParamItemSelected( ComboBox& sender, int itemIndex )
+{
+   if ( m_updating )
+      return;
+   if ( itemIndex >= 0 && itemIndex < int( m_enumValues.Length() ) )
+      ApplyParamValue( Variant( m_enumValues[itemIndex] ) );
+}
+
+void ProcessGraphInterface::e_ParamEditCompleted( Edit& sender )
+{
+   if ( m_updating )
+      return;
+   ApplyParamValue( Variant( sender.Text() ) );
+}
+
 // ----------------------------------------------------------------------------
 // GUI construction
 // ----------------------------------------------------------------------------
@@ -892,7 +1414,7 @@ ProcessGraphInterface::GUIData::GUIData( ProcessGraphInterface& w )
    Aux_SpinBox.OnValueUpdated( (SpinBox::value_event_handler)&ProcessGraphInterface::e_SpinValueUpdated, w );
    OpenNative_PushButton.SetText( "Process Window" );
    OpenNative_PushButton.SetToolTip( "<p>Open the process's own window with this node's parameters "
-      "(same as clicking the node).</p>" );
+      "(same as double-clicking the node). Edits made there return through a process icon: see Sync with icon.</p>" );
    OpenNative_PushButton.OnClick( (Button::click_event_handler)&ProcessGraphInterface::e_Click, w );
    Aux_Sizer.SetSpacing( 4 );
    Aux_Sizer.Add( Aux_Label );
@@ -900,30 +1422,69 @@ ProcessGraphInterface::GUIData::GUIData( ProcessGraphInterface& w )
    Aux_Sizer.AddStretch();
    Aux_Sizer.Add( OpenNative_PushButton );
 
+   // Parameter editor
+   Params_TreeBox.SetNumberOfColumns( 2 );
+   Params_TreeBox.SetHeaderText( 0, "Parameter" );
+   Params_TreeBox.SetHeaderText( 1, "Value" );
+   Params_TreeBox.EnableAlternateRowColor();
+   Params_TreeBox.SetScaledMinHeight( 160 );
+   Params_TreeBox.OnCurrentNodeUpdated( (TreeBox::node_navigation_event_handler)&ProcessGraphInterface::e_ParamCurrentNode, w );
+   Params_TreeBox.OnNodeExpanded( (TreeBox::node_expand_event_handler)&ProcessGraphInterface::e_ParamNodeExpanded, w );
+   Params_TreeBox.OnNodeCollapsed( (TreeBox::node_expand_event_handler)&ProcessGraphInterface::e_ParamNodeExpanded, w );
+
+   ParamName_Label.SetMinWidth( labelWidth );
+   ParamName_Label.SetTextAlignment( TextAlign::Left|TextAlign::VertCenter );
+   ParamSlider_Control.SetScaledMinWidth( 260 );
+   ParamSlider_Control.OnValueUpdated( (NumericEdit::value_event_handler)&ProcessGraphInterface::e_ParamValueUpdated, w );
+   ParamNumber_Edit.OnValueUpdated( (NumericEdit::value_event_handler)&ProcessGraphInterface::e_ParamValueUpdated, w );
+   ParamBool_CheckBox.SetText( "Enabled" );
+   ParamBool_CheckBox.OnClick( (Button::click_event_handler)&ProcessGraphInterface::e_ParamClick, w );
+   ParamEnum_ComboBox.OnItemSelected( (ComboBox::item_event_handler)&ProcessGraphInterface::e_ParamItemSelected, w );
+   ParamText_Edit.SetScaledMinWidth( 200 );
+   ParamText_Edit.OnEditCompleted( (Edit::edit_event_handler)&ProcessGraphInterface::e_ParamEditCompleted, w );
+   ParamReset_PushButton.SetText( "Default" );
+   ParamReset_PushButton.SetToolTip( "<p>Reset this parameter to the process default.</p>" );
+   ParamReset_PushButton.OnClick( (Button::click_event_handler)&ProcessGraphInterface::e_ParamClick, w );
+   AddRow_PushButton.SetText( "Add Row" );
+   AddRow_PushButton.OnClick( (Button::click_event_handler)&ProcessGraphInterface::e_ParamClick, w );
+   RemoveRow_PushButton.SetText( "Remove Row" );
+   RemoveRow_PushButton.OnClick( (Button::click_event_handler)&ProcessGraphInterface::e_ParamClick, w );
+
+   ParamEdit_Sizer.SetSpacing( 4 );
+   ParamEdit_Sizer.Add( ParamName_Label );
+   ParamEdit_Sizer.Add( ParamSlider_Control, 100 );
+   ParamEdit_Sizer.Add( ParamNumber_Edit );
+   ParamEdit_Sizer.Add( ParamBool_CheckBox );
+   ParamEdit_Sizer.Add( ParamEnum_ComboBox );
+   ParamEdit_Sizer.Add( ParamText_Edit, 100 );
+   ParamEdit_Sizer.Add( ParamInfo_Label, 100 );
+   ParamEdit_Sizer.AddStretch();
+   ParamEdit_Sizer.Add( ParamReset_PushButton );
+   ParamEdit_Sizer.Add( AddRow_PushButton );
+   ParamEdit_Sizer.Add( RemoveRow_PushButton );
+
    LinkIcon_CheckBox.SetText( "Sync with icon:" );
-   LinkIcon_CheckBox.SetToolTip( "<p>Keep this node's parameters synchronized with a process icon. "
-      "Edit the process in its native interface, drag its New Instance triangle onto the icon, and the "
-      "graph recomputes. This is the way to edit table parameters such as curves.</p>" );
+   LinkIcon_CheckBox.SetToolTip( "<p>Keep this node's parameters synchronized with a process icon: when the "
+      "icon changes (e.g. you drag the process window's New Instance triangle onto it), the node takes its "
+      "parameters. Edits made here are kept until the icon changes again.</p>" );
    LinkIcon_CheckBox.OnClick( (Button::click_event_handler)&ProcessGraphInterface::e_Click, w );
    LinkIcon_ComboBox.OnItemSelected( (ComboBox::item_event_handler)&ProcessGraphInterface::e_ItemSelected, w );
    Icon_Sizer.SetSpacing( 4 );
    Icon_Sizer.Add( LinkIcon_CheckBox );
    Icon_Sizer.Add( LinkIcon_ComboBox, 100 );
 
-   ProcessHelp_Label.SetText( "Click the node to open its process window. Edit the parameters there, then "
-                              "drag the window's New Instance triangle onto the workspace: the new icon is "
-                              "linked to this node and the graph updates. Later edits: drag the triangle "
-                              "onto that same icon.\n\n"
-                              "Orange sockets are image parameters of the process (e.g. LRGB channels); "
-                              "connecting one sets that image. Blue $inN sockets replace $in1, $in2, ... "
-                              "in text parameters such as PixelMath expressions." );
+   ProcessHelp_Label.SetText( "Edit parameters above; the graph updates as you go. Orange sockets are image "
+                              "parameters (e.g. LRGB channels): connecting one sets that image. Blue $inN "
+                              "sockets replace $in1, $in2, ... in text parameters such as PixelMath "
+                              "expressions. Double-click the node to open the process's own window." );
    ProcessHelp_Label.EnableWordWrapping();
 
    ProcessRow_Sizer.SetSpacing( 4 );
+   ProcessRow_Sizer.Add( Params_TreeBox, 100 );
+   ProcessRow_Sizer.Add( ParamEdit_Sizer );
    ProcessRow_Sizer.Add( Aux_Sizer );
    ProcessRow_Sizer.Add( Icon_Sizer );
    ProcessRow_Sizer.Add( ProcessHelp_Label );
-   ProcessRow_Sizer.AddStretch();
    ProcessRow.SetSizer( ProcessRow_Sizer );
 
    Empty_Label.SetText( "Select a node to edit it.\n\n"
