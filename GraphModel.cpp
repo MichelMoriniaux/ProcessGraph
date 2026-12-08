@@ -8,6 +8,7 @@
 #include <pcl/Console.h>
 #include <pcl/ElapsedTime.h>
 #include <pcl/Exception.h>
+#include <pcl/ICCProfile.h>
 #include <pcl/ImageVariant.h>
 #include <pcl/IntegerResample.h>
 #include <pcl/Process.h>
@@ -99,6 +100,51 @@ static ImageWindow MakeHiddenCopy( const ImageVariant& src, const IsoString& id 
    ImageVariant dst = w.MainView().Image();
    dst.CopyImage( src );
    return w;
+}
+
+/*
+ * Copies the image metadata of view src (FITS keywords, ICC profile, storable
+ * view properties and the astrometric solution) to window dst, so it travels
+ * along the pipeline as it does when processes run on an image directly. The
+ * astrometric solution is copied only when both images have the same size
+ * (not for proxies; ImageWindow::CopyAstrometricSolution needs it anyway); on
+ * a window that is being updated, a stale solution is removed.
+ */
+static void CopyMetadata( ImageWindow& dst, const View& src )
+{
+   if ( dst.IsNull() || src.IsNull() )
+      return;
+   try
+   {
+      ImageWindow sw = src.Window();
+      if ( sw.IsNull() )
+         return;
+
+      dst.SetKeywords( sw.Keywords() );
+
+      ICCProfile icc;
+      if ( sw.GetICCProfile( icc ) )
+         dst.SetICCProfile( icc );
+
+      static const IsoString solutionPrefix( "PCL:AstrometricSolution:" );
+      PropertyArray props;
+      for ( const Property& p : src.StorablePermanentProperties() )
+         if ( !p.Id().StartsWith( solutionPrefix ) )
+            props << p;
+      View dv = dst.MainView();
+      dv.SetStorablePermanentProperties( props, false/*notify*/ );
+
+      bool sameSize = dv.Width() == src.Width() && dv.Height() == src.Height();
+      if ( sameSize && sw.HasAstrometricSolution() && sw.MainView().Width() == src.Width()
+                                                   && sw.MainView().Height() == src.Height() )
+         dst.CopyAstrometricSolution( sw, false/*notify*/ );
+      else if ( dst.HasAstrometricSolution() )
+         dst.ClearAstrometricSolution( false/*notify*/ );
+   }
+   catch ( Exception& x )
+   {
+      Console().WarningLn( "<end><cbr>ProcessGraph: could not copy the metadata of '" + src.FullId() + "': " + x.Message() );
+   }
 }
 
 static const size_type ScalarRow = ScalarParameterRow; // see GraphModel.h
@@ -219,18 +265,28 @@ static String EncodeParameters( const ProcessInstance& inst )
    {
       if ( p.IsReadOnly() )
          continue;
-      if ( p.IsTable() )
+      // A parameter that cannot be read is skipped (it loads with its default
+      // value) instead of failing the whole graph.
+      try
       {
-         size_type rows = inst.TableRowCount( p );
-         entries << p.Id() + IsoString().Format( "#%u", unsigned( rows ) );
-         for ( const ProcessParameter& c : p.TableColumns() )
-            if ( !c.IsReadOnly() )
-               for ( size_type r = 0; r < rows; ++r )
-                  entries << p.Id() + '.' + c.Id() + IsoString().Format( "@%u=", unsigned( r ) )
-                           + EncodeValue( inst.ParameterValue( c, r ), c );
+         IsoStringList pe;
+         if ( p.IsTable() )
+         {
+            size_type rows = inst.TableRowCount( p );
+            pe << p.Id() + IsoString().Format( "#%u", unsigned( rows ) );
+            for ( const ProcessParameter& c : p.TableColumns() )
+               if ( !c.IsReadOnly() )
+                  for ( size_type r = 0; r < rows; ++r )
+                     pe << p.Id() + '.' + c.Id() + IsoString().Format( "@%u=", unsigned( r ) )
+                         + EncodeValue( inst.ParameterValue( c, r ), c );
+         }
+         else
+            pe << p.Id() + '=' + EncodeValue( inst.ParameterValue( p, ScalarRow ), p );
+         entries.Add( pe );
       }
-      else
-         entries << p.Id() + '=' + EncodeValue( inst.ParameterValue( p, ScalarRow ), p );
+      catch ( Exception& )
+      {
+      }
    }
    return String( IsoString().ToSeparated( entries, ';' ) );
 }
@@ -838,6 +894,7 @@ void ProcessGraph::EvaluateSource( GraphNode& n )
       IntegerResample R( -m_previewScale );
       R >> static_cast<Image&>( *tmp );
       n.owned = MakeHiddenCopy( tmp, CacheId( n ) );
+      CopyMetadata( n.owned, v ); // keywords and properties; no astrometric solution at proxy size
       n.result = n.owned.MainView();
    }
    else
@@ -885,6 +942,7 @@ void ProcessGraph::EvaluateProcess( GraphNode& n )
    if ( !in.IsNull() )
    {
       n.owned = MakeHiddenCopy( in.Image(), CacheId( n ) );
+      CopyMetadata( n.owned, in );
       n.result = n.owned.MainView();
    }
 
@@ -1117,6 +1175,7 @@ ImageWindow ProcessGraph::Publish( int outputNodeId )
    if ( w.IsNull() )
    {
       w = MakeHiddenCopy( src, n->viewId );
+      CopyMetadata( w, r );
       w.Show();
       w.ZoomToFit( true/*optimalFit*/, false/*allowMagnification*/ );
    }
@@ -1128,6 +1187,7 @@ ImageWindow ProcessGraph::Publish( int outputNodeId )
       ImageVariant dst = mv.Image();
       dst.CopyImage( src );
       mv.Unlock();
+      CopyMetadata( w, r );
       w.Regenerate();
    }
    return w;

@@ -517,6 +517,31 @@ static bool SliderRange( const ProcessParameter& p, double& lo, double& hi )
    return lo < hi && lo > -1.0e7 && hi < 1.0e7;
 }
 
+/*
+ * Elements of an enumeration parameter. The core cannot list the elements of
+ * some enumerations (CurvesTransformation's Rt, Gt, ... interpolation types
+ * fail in GetParameterElementIdentifier()); returns false for those, which are
+ * then shown and edited as integers. Failures are remembered, so the failing
+ * core call is made once per parameter and session.
+ */
+static bool ReadEnumeration( const ProcessParameter& p, ProcessParameter::enumeration_element_list& elements )
+{
+   static IsoStringList s_unreadable;
+   IsoString key = p.ParentProcess().Id() + '.' + p.Id();
+   if ( s_unreadable.Contains( key ) )
+      return false;
+   try
+   {
+      elements = p.EnumerationElements();
+      return !elements.IsEmpty();
+   }
+   catch ( Exception& )
+   {
+      s_unreadable << key;
+      return false;
+   }
+}
+
 static String ParamValueText( const ProcessInstance& inst, const ProcessParameter& p, size_type row )
 {
    if ( p.IsBlock() )
@@ -529,9 +554,11 @@ static String ParamValueText( const ProcessInstance& inst, const ProcessParamete
    if ( p.IsEnumeration() )
    {
       int x = v.ToInt();
-      for ( const ProcessParameter::EnumerationElement& e : p.EnumerationElements() )
-         if ( e.value == x )
-            return String( e.id );
+      ProcessParameter::enumeration_element_list elements;
+      if ( ReadEnumeration( p, elements ) )
+         for ( const ProcessParameter::EnumerationElement& e : elements )
+            if ( e.value == x )
+               return String( e.id );
       return String( x );
    }
    if ( p.IsReal() )
@@ -613,53 +640,63 @@ void ProcessGraphInterface::RebuildParamTree()
             if ( !description.IsEmpty() )
                node->SetToolTip( 0, description );
 
-            if ( p.IsTable() )
+            // One failing parameter must not hide the ones after it: show
+            // its error in place and go on.
+            try
             {
-               size_type rows = inst.TableRowCount( p );
-               node->SetText( 1, String().Format( "(table, %u row%s)", unsigned( rows ), (rows == 1) ? "" : "s" ) );
-               ParamEntry te;
-               te.param = p.Id();
-               te.isTable = true;
-               addEntry( node, te );
+               if ( p.IsTable() )
+               {
+                  size_type rows = inst.TableRowCount( p );
+                  node->SetText( 1, String().Format( "(table, %u row%s)", unsigned( rows ), (rows == 1) ? "" : "s" ) );
+                  ParamEntry te;
+                  te.param = p.Id();
+                  te.isTable = true;
+                  addEntry( node, te );
 
-               ProcessParameter::parameter_list columns = p.TableColumns();
-               size_type shownRows = Min( rows, MaxTableRowsShown );
-               for ( size_type r = 0; r < shownRows; ++r )
-                  for ( const ProcessParameter& c : columns )
-                  {
-                     TreeBox::Node* cell = new TreeBox::Node( *node, -1 );
-                     cell->SetText( 0, String().Format( "[%u] ", unsigned( r ) ) + String( c.Id() ) );
-                     cell->SetText( 1, ParamValueText( inst, c, r ) );
-                     if ( c.IsReadOnly() )
+                  ProcessParameter::parameter_list columns = p.TableColumns();
+                  size_type shownRows = Min( rows, MaxTableRowsShown );
+                  for ( size_type r = 0; r < shownRows; ++r )
+                     for ( const ProcessParameter& c : columns )
                      {
-                        cell->SetTextColor( 0, readOnlyColor );
-                        cell->SetTextColor( 1, readOnlyColor );
+                        TreeBox::Node* cell = new TreeBox::Node( *node, -1 );
+                        cell->SetText( 0, String().Format( "[%u] ", unsigned( r ) ) + String( c.Id() ) );
+                        cell->SetText( 1, ParamValueText( inst, c, r ) );
+                        if ( c.IsReadOnly() )
+                        {
+                           cell->SetTextColor( 0, readOnlyColor );
+                           cell->SetTextColor( 1, readOnlyColor );
+                        }
+                        ParamEntry ce;
+                        ce.param = p.Id();
+                        ce.column = c.Id();
+                        ce.row = int( r );
+                        addEntry( cell, ce );
                      }
-                     ParamEntry ce;
-                     ce.param = p.Id();
-                     ce.column = c.Id();
-                     ce.row = int( r );
-                     addEntry( cell, ce );
+                  if ( rows > shownRows )
+                  {
+                     TreeBox::Node* more = new TreeBox::Node( *node, -1 );
+                     more->SetText( 0, String().Format( "(%u more rows)", unsigned( rows - shownRows ) ) );
+                     addEntry( more, te );
                   }
-               if ( rows > shownRows )
-               {
-                  TreeBox::Node* more = new TreeBox::Node( *node, -1 );
-                  more->SetText( 0, String().Format( "(%u more rows)", unsigned( rows - shownRows ) ) );
-                  addEntry( more, te );
+                  node->Expand( m_expandedTables.Contains( p.Id() ) );
                }
-               node->Expand( m_expandedTables.Contains( p.Id() ) );
+               else
+               {
+                  node->SetText( 1, ParamValueText( inst, p, ScalarParameterRow ) );
+                  if ( p.IsReadOnly() )
+                  {
+                     node->SetTextColor( 0, readOnlyColor );
+                     node->SetTextColor( 1, readOnlyColor );
+                  }
+                  ParamEntry se;
+                  se.param = p.Id();
+                  addEntry( node, se );
+               }
             }
-            else
+            catch ( Exception& x )
             {
-               node->SetText( 1, ParamValueText( inst, p, ScalarParameterRow ) );
-               if ( p.IsReadOnly() )
-               {
-                  node->SetTextColor( 0, readOnlyColor );
-                  node->SetTextColor( 1, readOnlyColor );
-               }
-               ParamEntry se;
-               se.param = p.Id();
-               addEntry( node, se );
+               node->SetText( 1, "(cannot read: " + x.Message() + ")" );
+               node->SetTextColor( 1, readOnlyColor );
             }
          }
       }
@@ -752,17 +789,30 @@ void ProcessGraphInterface::UpdateParamEditor()
             else
             {
                Variant v = inst.ParameterValue( p, row );
+               ProcessParameter::enumeration_element_list elements;
                if ( p.IsBoolean() )
                {
                   GUI->ParamBool_CheckBox.SetChecked( v.ToBool() );
                   GUI->ParamBool_CheckBox.Show();
+               }
+               else if ( p.IsEnumeration() && !ReadEnumeration( p, elements ) )
+               {
+                  // Element names not available: edit the value as an integer.
+                  NumericEdit& edit = GUI->ParamNumber_Edit;
+                  edit.SetReal( false );
+                  edit.SetPrecision( 0 );
+                  edit.SetRange( 0, 1000 );
+                  edit.SetValue( v.ToInt() );
+                  edit.Show();
+                  GUI->ParamInfo_Label.SetText( "The process does not name the values of this option: enter its number." );
+                  GUI->ParamInfo_Label.Show();
                }
                else if ( p.IsEnumeration() )
                {
                   GUI->ParamEnum_ComboBox.Clear();
                   m_enumValues.Clear();
                   int x = v.ToInt(), currentItem = -1;
-                  for ( const ProcessParameter::EnumerationElement& el : p.EnumerationElements() )
+                  for ( const ProcessParameter::EnumerationElement& el : elements )
                   {
                      if ( el.value == x )
                         currentItem = int( m_enumValues.Length() );
@@ -1256,6 +1306,8 @@ void ProcessGraphInterface::e_ParamValueUpdated( NumericEdit& sender, double val
       ProcessParameter p = EntryParameter( n->instance->ParentProcess(), e->param, e->column );
       if ( p.IsReal() )
          ApplyParamValue( Variant( value ) );
+      else if ( p.IsEnumeration() )
+         ApplyParamValue( Variant( int( Round( value ) ) ) );
       else
          ApplyParamValue( Variant( int64( Round( value ) ) ) );
    }
